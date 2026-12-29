@@ -26,4 +26,5 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: |
-          python publish_ig.py "https://YOUR_IMAGE_URL_HERE.jpg" "Test post from GitHub Actions"
+          python publish_ig.py "https://raw.githubusercontent.com/krsna2004/ig-autoposter/main/test.png
+          " "Test post from GitHub Actions"
