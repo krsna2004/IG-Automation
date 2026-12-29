@@ -231,7 +231,7 @@ class TestPublishIg(unittest.TestCase):
             self.assertLess(dst.stat().st_size, publish_ig.MAX_IMAGE_BYTES)
             self.assertTrue(publish_ig.is_instagram_compliant_jpeg(dst))
             with Image.open(dst) as im:
-                self.assertEqual(im.size, (1080, 1080))
+                self.assertEqual(im.size, (1080, 1350))
                 self.assertEqual(im.format, "JPEG")
                 self.assertEqual(im.mode, "RGB")
 
@@ -415,7 +415,14 @@ class TestPublishIg(unittest.TestCase):
             )
 
         self.assertEqual(
-            result, {"creation_id": "container_1", "media_id": "media_999"}
+            result,
+            {
+                "creation_id": "container_1",
+                "media_id": "media_999",
+                "first_comment_status": "skipped",
+                "first_comment_id": None,
+                "first_comment_error": None,
+            },
         )
         self.assertEqual(mock_post.call_count, 3)
         mock_sleep.assert_called()

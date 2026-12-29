@@ -19,7 +19,7 @@ or process environment variables. Optional secrets:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -50,11 +50,14 @@ TARGET_SCALED_WIDTH = 1080
 MIN_ASPECT_RATIO = 0.8   # 4:5 portrait
 MAX_ASPECT_RATIO = 1.91  # 1.91:1 landscape
 MAX_CAPTION_LENGTH = 2200
+MAX_ALT_TEXT_LENGTH = 1000
 MAX_HASHTAGS = 30
+IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 PUBLISH_RETRY_ATTEMPTS = 3
 PUBLISH_RETRY_DELAY_SECONDS = 3.0
 SUPPORTED_MEDIA_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
-CARD_SIZE = 1080
+CARD_WIDTH = 1080
+CARD_HEIGHT = 1350
 FONT_CANDIDATES_BOLD = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -252,6 +255,7 @@ def create_media_container(
     access_token: str,
     image_url: str,
     caption: str,
+    alt_text: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """Step 1: Create an Instagram image media container via POST /{id}/media."""
@@ -262,6 +266,12 @@ def create_media_container(
         "caption": caption,
         "access_token": access_token,
     }
+    if alt_text is not None:
+        cleaned_alt = alt_text.strip()
+        if cleaned_alt:
+            if len(cleaned_alt) > MAX_ALT_TEXT_LENGTH:
+                cleaned_alt = cleaned_alt[: MAX_ALT_TEXT_LENGTH - 1].rstrip() + "…"
+            data["alt_text"] = cleaned_alt
     response = requests.post(url, data=data, timeout=timeout)
     payload = _parse_graph_response(response)
 
@@ -352,15 +362,67 @@ def publish_media_container(
     return str(media_id)
 
 
+def post_first_comment(
+    media_id: str,
+    access_token: str,
+    message: str,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Post an optional first comment on a published IG media object (non-fatal)."""
+    cleaned = message.strip()
+    if not cleaned:
+        return {"status": "skipped", "comment_id": None, "error": None}
+    if len(cleaned) > MAX_CAPTION_LENGTH:
+        cleaned = cleaned[: MAX_CAPTION_LENGTH - 1].rstrip() + "…"
+
+    base_url = resolve_graph_api_base_url(access_token)
+    url = f"{base_url}/{media_id}/comments"
+    data = {
+        "message": cleaned,
+        "access_token": access_token,
+    }
+    try:
+        response = requests.post(url, data=data, timeout=timeout)
+        payload = _parse_graph_response(response)
+        comment_id = payload.get("id")
+        if not comment_id:
+            raise InstagramAPIError(
+                f"Comment response did not include an 'id': {payload}"
+            )
+        return {"status": "posted", "comment_id": str(comment_id), "error": None}
+    except (InstagramAPIError, requests.RequestException) as exc:
+        err_text = str(exc)
+        perm_hint = ""
+        if (
+            isinstance(exc, InstagramAPIError)
+            and (
+                exc.code in (10, 190, 200)
+                or "permission" in err_text.lower()
+                or "manage_comments" in err_text.lower()
+            )
+        ):
+            perm_hint = (
+                " (Hint: ensure IG_ACCESS_TOKEN includes instagram_manage_comments "
+                "or instagram_business_manage_comments permission.)"
+            )
+        print(
+            f"Warning: first comment failed for media_id={media_id}: {err_text}{perm_hint}",
+            file=sys.stderr,
+        )
+        return {"status": "failed", "comment_id": None, "error": err_text}
+
+
 def publish_image(
     image_url: str,
     caption: str,
     *,
+    alt_text: str | None = None,
+    first_comment: str | None = None,
     env_path: Path | None = None,
     wait_for_ready: bool = True,
     poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     poll_timeout: float = DEFAULT_POLL_TIMEOUT_SECONDS,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """End-to-end helper to create and publish an Instagram image post."""
     validated_url = validate_public_image_url(image_url)
     ig_user_id, access_token = load_credentials(env_path=env_path)
@@ -370,6 +432,7 @@ def publish_image(
         access_token=access_token,
         image_url=validated_url,
         caption=caption,
+        alt_text=alt_text,
     )
 
     if wait_for_ready:
@@ -386,7 +449,25 @@ def publish_image(
         creation_id=creation_id,
     )
 
-    return {"creation_id": creation_id, "media_id": media_id}
+    comment_result: dict[str, Any] = {
+        "status": "skipped",
+        "comment_id": None,
+        "error": None,
+    }
+    if first_comment and first_comment.strip():
+        comment_result = post_first_comment(
+            media_id=media_id,
+            access_token=access_token,
+            message=first_comment,
+        )
+
+    return {
+        "creation_id": creation_id,
+        "media_id": media_id,
+        "first_comment_status": comment_result["status"],
+        "first_comment_id": comment_result["comment_id"],
+        "first_comment_error": comment_result["error"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -422,17 +503,58 @@ def save_topics(topics_path: Path, data: dict[str, Any]) -> None:
 def find_next_pending_topic(
     data: dict[str, Any],
     topic_id: str | None = None,
+    today_ist: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return the requested pending topic by id, or the first pending topic."""
-    for topic in data.get("topics", []):
-        if not isinstance(topic, dict):
-            continue
-        if topic.get("status") != "pending":
-            continue
-        if topic_id is not None and topic.get("id") != topic_id:
-            continue
-        return topic
-    return None
+    """Return the requested pending topic by id, or the next eligible pending topic for today (IST)."""
+    topics = [t for t in data.get("topics", []) if isinstance(t, dict) and t.get("status") == "pending"]
+    if topic_id is not None:
+        for topic in topics:
+            if topic.get("id") == topic_id:
+                return topic
+        return None
+
+    ist_date = today_ist or datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
+    eligible: list[dict[str, Any]] = []
+    for topic in topics:
+        sched = str(topic.get("scheduled_date") or "").strip()
+        if not sched or sched <= ist_date:
+            eligible.append(topic)
+
+    if not eligible:
+        return None
+
+    # Prefer a topic explicitly scheduled for today (IST) first.
+    for topic in eligible:
+        if str(topic.get("scheduled_date") or "").strip() == ist_date:
+            return topic
+
+    # Otherwise choose the earliest dated eligible topic, preserving queue order for undated ones.
+    eligible.sort(
+        key=lambda t: (
+            0 if str(t.get("scheduled_date") or "").strip() else 1,
+            str(t.get("scheduled_date") or ""),
+        )
+    )
+    return eligible[0]
+
+
+def resolve_alt_text(topic: dict[str, Any], brand: str = "The Kisan Store") -> str:
+    """Return topic alt_text (<= 1000 chars), or generate a concise fallback description."""
+    existing = str(topic.get("alt_text") or "").strip()
+    if existing:
+        if len(existing) > MAX_ALT_TEXT_LENGTH:
+            return existing[: MAX_ALT_TEXT_LENGTH - 1].rstrip() + "…"
+        return existing
+
+    title = str(topic.get("title") or "Store update").strip()
+    category = str(topic.get("category") or "Agricultural & hardware essentials").strip()
+    fallback = (
+        f"Instagram post from {brand} in Astawan, Kumher, Bharatpur featuring "
+        f"{title} ({category}). Visit thekisanstore.in or call +91 96675 40112."
+    )
+    if len(fallback) > MAX_ALT_TEXT_LENGTH:
+        fallback = fallback[: MAX_ALT_TEXT_LENGTH - 1].rstrip() + "…"
+    return fallback
 
 
 def _trim_caption(caption: str) -> str:
@@ -797,190 +919,55 @@ def generate_branded_card_jpeg(
     brand: str,
     dst_path: Path,
 ) -> Path:
-    """Generate a 1080x1080 branded JPEG card for The Kisan Store.
+    """Generate a 1080x1350 (4:5) branded JPEG post for The Kisan Store.
 
     If ``HF_TOKEN`` is set and the topic defines ``image_prompt``, attempts
-    Hugging Face Inference Router generation first and falls back to Pillow.
+    Hugging Face Inference Router generation first and overlays branding via
+    ``scripts/compose_post.py``. Otherwise composes the official red/gold
+    4:5 branded card directly.
     """
     hf_token = os.getenv("HF_TOKEN", "").strip()
     image_prompt = str(topic.get("image_prompt") or "").strip()
+    raw_bg: Path | None = None
+    tmp_hf = dst_path.with_suffix(".hf_bg.jpg")
     if hf_token and image_prompt:
-        if _try_hf_generate_image(image_prompt, dst_path, hf_token):
-            return dst_path
+        if _try_hf_generate_image(image_prompt, tmp_hf, hf_token):
+            raw_bg = tmp_hf
 
-    from PIL import Image, ImageDraw
-
-    bg_dark = (22, 58, 36)      # #163A24
-    bg_inner = (30, 77, 48)     # #1E4D30
-    accent_gold = (224, 164, 59)  # #E0A43B
-    gold_soft = (238, 198, 118)
-    cream = (244, 239, 230)     # #F4EFE6
-    white = (255, 255, 255)
-    muted_green = (196, 219, 202)
-    pill_bg = (224, 164, 59)
-    pill_text = (22, 58, 36)
-
-    canvas = Image.new("RGB", (CARD_SIZE, CARD_SIZE), bg_dark)
-    draw = ImageDraw.Draw(canvas)
-
-    # Top and bottom harvest-gold accent bars.
-    draw.rectangle([0, 0, CARD_SIZE, 18], fill=accent_gold)
-    draw.rectangle([0, CARD_SIZE - 18, CARD_SIZE, CARD_SIZE], fill=accent_gold)
-
-    # Decorative subtle concentric arcs in background corner for depth.
-    draw.ellipse([720, -180, 1280, 380], outline=(38, 92, 58), width=4)
-    draw.ellipse([780, -120, 1220, 320], outline=(46, 108, 68), width=2)
-    draw.ellipse([-220, 740, 340, 1300], outline=(38, 92, 58), width=4)
-
-    # Layered inner card frame.
-    margin = 58
-    draw.rounded_rectangle(
-        [margin, margin + 8, CARD_SIZE - margin, CARD_SIZE - margin - 8],
-        radius=28,
-        fill=bg_inner,
-        outline=accent_gold,
-        width=3,
-    )
-
-    content_left = 114
-    content_right = CARD_SIZE - 114
-    content_width = content_right - content_left
-
-    # Top brand pill badge.
-    brand_font = _load_font(FONT_CANDIDATES_BOLD, 28)
-    brand_label = (brand or "The Kisan Store").upper()
-    bw, bh = _measure_text(draw, brand_label, brand_font)
-    pill_pad_x, pill_pad_y = 28, 14
-    pill_x1 = content_left
-    pill_y1 = 118
-    pill_x2 = min(content_right, pill_x1 + bw + pill_pad_x * 2)
-    pill_y2 = pill_y1 + bh + pill_pad_y * 2
-    draw.rounded_rectangle(
-        [pill_x1, pill_y1, pill_x2, pill_y2],
-        radius=(pill_y2 - pill_y1) // 2,
-        fill=pill_bg,
-    )
-    draw.text(
-        (pill_x1 + pill_pad_x, pill_y1 + pill_pad_y - 2),
-        brand_label,
-        font=brand_font,
-        fill=pill_text,
-    )
-
-    # Category tag badge.
-    category = str(topic.get("category") or "FARMING ESSENTIALS").strip().upper()
-    cat_font = _load_font(FONT_CANDIDATES_BOLD, 22)
-    cat_lines = _wrap_text_to_width(draw, category, cat_font, content_width - 36, max_lines=1)
-    cat_text = cat_lines[0] if cat_lines else "FARMING ESSENTIALS"
-    cw, ch = _measure_text(draw, cat_text, cat_font)
-    cat_y1 = pill_y2 + 34
-    cat_y2 = cat_y1 + ch + 20
-    draw.rounded_rectangle(
-        [content_left, cat_y1, content_left + cw + 36, cat_y2],
-        radius=10,
-        outline=gold_soft,
-        width=2,
-    )
-    draw.text(
-        (content_left + 18, cat_y1 + 9),
-        cat_text,
-        font=cat_font,
-        fill=gold_soft,
-    )
-
-    # Title (auto-scaled to prevent clipping/overflow).
     title = str(topic.get("title") or "Healthy Crops, Strong Harvest").strip()
-    title_top = cat_y2 + 44
-    max_title_height = 285
-    title_font = _load_font(FONT_CANDIDATES_BOLD, 66)
-    title_lines: list[str] = []
-    line_step = 78
-
-    for font_size in (66, 58, 52, 46, 40):
-        candidate_font = _load_font(FONT_CANDIDATES_BOLD, font_size)
-        wrapped = _wrap_text_to_width(draw, title, candidate_font, content_width, max_lines=4)
-        _, sample_h = _measure_text(draw, "Ag", candidate_font)
-        step = int(sample_h * 1.24)
-        total_h = len(wrapped) * step
-        title_font = candidate_font
-        title_lines = wrapped
-        line_step = step
-        if total_h <= max_title_height:
-            break
-
-    y = title_top
-    for line in title_lines:
-        draw.text((content_left, y), line, font=title_font, fill=white)
-        y += line_step
-
-    # Gold divider rule below title.
-    divider_y = y + 24
-    draw.rectangle([content_left, divider_y, content_left + 140, divider_y + 6], fill=accent_gold)
-
-    # Excerpt from resolved caption body.
+    category = str(topic.get("category") or "STORE UPDATE").strip().upper()
     resolved_caption = resolve_caption(topic, brand)
     excerpt = _extract_caption_excerpt(resolved_caption)
     if not excerpt:
         excerpt = textwrap.shorten(
             f"Trusted quality farm and home essentials from {brand}.",
-            width=160,
+            width=140,
             placeholder="…",
         )
+    else:
+        excerpt = textwrap.shorten(excerpt, width=140, placeholder="…")
 
-    footer_line_y = CARD_SIZE - 152
-    excerpt_top = divider_y + 40
-    avail_excerpt_h = max(80, footer_line_y - 34 - excerpt_top)
-    body_font = _load_font(FONT_CANDIDATES_REGULAR, 31)
-    body_lines: list[str] = []
-    body_step = 42
+    try:
+        scripts_dir = Path(__file__).resolve().parent / "scripts"
+        if str(scripts_dir) not in sys.path and (scripts_dir / "compose_post.py").is_file():
+            sys.path.insert(0, str(scripts_dir))
+        import compose_post  # type: ignore[import-not-found]
 
-    for body_size in (31, 28, 25):
-        candidate_body_font = _load_font(FONT_CANDIDATES_REGULAR, body_size)
-        _, bh_sample = _measure_text(draw, "Ag", candidate_body_font)
-        step = int(bh_sample * 1.38)
-        max_lines = max(2, avail_excerpt_h // step)
-        wrapped_body = _wrap_text_to_width(
-            draw, excerpt, candidate_body_font, content_width, max_lines=max_lines
+        return compose_post.compose_post_image(
+            output_path=dst_path,
+            headline=title,
+            subheadline=excerpt,
+            category=category,
+            background_path=raw_bg,
+            style="hero",
+            cta_badge=str(topic.get("cta_badge") or "").strip(),
         )
-        body_font = candidate_body_font
-        body_lines = wrapped_body
-        body_step = step
-        if len(wrapped_body) * step <= avail_excerpt_h:
-            break
-
-    by = excerpt_top
-    for line in body_lines:
-        draw.text((content_left, by), line, font=body_font, fill=cream)
-        by += body_step
-
-    # Bottom footer divider and handle.
-    draw.line(
-        [(content_left, footer_line_y), (content_right, footer_line_y)],
-        fill=(64, 118, 82),
-        width=2,
-    )
-    handle_font = _load_font(FONT_CANDIDATES_BOLD, 30)
-    tagline_font = _load_font(FONT_CANDIDATES_REGULAR, 24)
-    draw.text((content_left, footer_line_y + 24), "@thekisanstore", font=handle_font, fill=accent_gold)
-
-    tagline = "Quality Inputs • Better Yields"
-    tw, _ = _measure_text(draw, tagline, tagline_font)
-    draw.text(
-        (content_right - tw, footer_line_y + 29),
-        tagline,
-        font=tagline_font,
-        fill=muted_green,
-    )
-
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(
-        dst_path,
-        format="JPEG",
-        quality=92,
-        optimize=True,
-        progressive=False,
-    )
-    return dst_path
+    finally:
+        if tmp_hf.exists():
+            try:
+                tmp_hf.unlink()
+            except OSError:
+                pass
 
 
 def _to_repo_relative_posix(path: Path, repo_root: Path) -> str:
@@ -1075,14 +1062,69 @@ def prepare_topic(
     }
 
 
+def _sync_ledger_posted(
+    repo_root: Path,
+    topic_id: str,
+    post_id: str,
+    published_at: str,
+    first_comment_status: str | None = None,
+    first_comment_id: str | None = None,
+) -> None:
+    """Keep .agents/state/ledger.json in sync when a topic is posted."""
+    ledger_path = repo_root / ".agents" / "state" / "ledger.json"
+    if not ledger_path.is_file():
+        return
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if not isinstance(ledger, dict):
+            return
+        posts = ledger.setdefault("posts", [])
+        if not isinstance(posts, list):
+            return
+        matched = False
+        for entry in posts:
+            if isinstance(entry, dict) and entry.get("id") == topic_id:
+                entry["status"] = "posted"
+                entry["post_id"] = str(post_id)
+                entry["published_at"] = published_at
+                if first_comment_status:
+                    entry["first_comment_status"] = first_comment_status
+                if first_comment_id:
+                    entry["first_comment_id"] = str(first_comment_id)
+                matched = True
+                break
+        if not matched:
+            record: dict[str, Any] = {
+                "id": topic_id,
+                "status": "posted",
+                "post_id": str(post_id),
+                "published_at": published_at,
+            }
+            if first_comment_status:
+                record["first_comment_status"] = first_comment_status
+            if first_comment_id:
+                record["first_comment_id"] = str(first_comment_id)
+            posts.append(record)
+        ledger_path.write_text(
+            json.dumps(ledger, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Warning: failed to update ledger.json ({exc})", file=sys.stderr)
+
+
 def mark_topic_posted(
     topics_path: Path,
     topic_id: str,
     post_id: str,
     image_url: str,
     caption: str,
+    *,
+    alt_text: str | None = None,
+    first_comment_status: str | None = None,
+    first_comment_id: str | None = None,
 ) -> dict[str, Any]:
-    """Update a topic's status to posted and persist topics.json."""
+    """Update a topic's status to posted and persist topics.json (+ ledger.json if present)."""
     data = load_topics(topics_path)
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     matched: dict[str, Any] | None = None
@@ -1095,6 +1137,12 @@ def mark_topic_posted(
             topic["published_at"] = timestamp
             topic["image_url"] = image_url
             topic["caption"] = caption
+            if alt_text:
+                topic["alt_text"] = alt_text
+            if first_comment_status:
+                topic["first_comment_status"] = first_comment_status
+            if first_comment_id:
+                topic["first_comment_id"] = str(first_comment_id)
             matched = topic
             break
 
@@ -1102,6 +1150,14 @@ def mark_topic_posted(
         raise ValueError(f"Topic id {topic_id!r} not found in {topics_path}.")
 
     save_topics(topics_path, data)
+    _sync_ledger_posted(
+        topics_path.resolve().parent,
+        topic_id=topic_id,
+        post_id=str(post_id),
+        published_at=timestamp,
+        first_comment_status=first_comment_status,
+        first_comment_id=first_comment_id,
+    )
     return matched
 
 
@@ -1145,6 +1201,18 @@ def build_parser() -> argparse.ArgumentParser:
         dest="caption",
         default=None,
         help="Caption text (including hashtags) for the Instagram post.",
+    )
+    parser.add_argument(
+        "--alt-text",
+        dest="alt_text",
+        default=None,
+        help="Optional native Instagram alt text (<= 1000 chars) for the image.",
+    )
+    parser.add_argument(
+        "--first-comment",
+        dest="first_comment",
+        default=None,
+        help="Optional first comment text to post after publishing (non-fatal).",
     )
     parser.add_argument(
         "--topics-file",
@@ -1253,7 +1321,6 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
                     },
                 )
 
-        # Print summary JSON (keep concise; omit full caption from GitHub outputs).
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
@@ -1270,6 +1337,16 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
         args.caption
         if args.caption is not None
         else resolve_caption(topic, brand)
+    )
+    alt_text = (
+        args.alt_text
+        if args.alt_text is not None
+        else resolve_alt_text(topic, brand)
+    )
+    first_comment = (
+        args.first_comment
+        if args.first_comment is not None
+        else str(topic.get("first_comment") or "").strip()
     )
     image_url = (args.image_url or str(topic.get("image_url") or "")).strip()
 
@@ -1305,6 +1382,8 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
                     "local_asset": local_asset,
                     "caption_length": len(caption),
                     "caption": caption,
+                    "alt_text": alt_text,
+                    "first_comment": first_comment,
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -1321,6 +1400,8 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
     result = publish_image(
         image_url=image_url,
         caption=caption,
+        alt_text=alt_text,
+        first_comment=first_comment or None,
         env_path=args.env_file,
         wait_for_ready=not args.no_wait,
         poll_timeout=args.poll_timeout,
@@ -1332,6 +1413,9 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
         post_id=post_id,
         image_url=image_url,
         caption=caption,
+        alt_text=alt_text,
+        first_comment_status=result.get("first_comment_status"),
+        first_comment_id=result.get("first_comment_id"),
     )
 
     if args.github_output is not None:
@@ -1340,12 +1424,14 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
             {
                 "topic_id": selected_id,
                 "post_id": post_id,
+                "first_comment_status": str(result.get("first_comment_status") or "skipped"),
             },
         )
 
     print(
         f"Published topic {selected_id} successfully! "
-        f"creation_id={result['creation_id']} post_id={post_id}"
+        f"creation_id={result['creation_id']} post_id={post_id} "
+        f"first_comment_status={result.get('first_comment_status')}"
     )
     return 0
 
@@ -1378,13 +1464,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             validated_url = validate_public_image_url(image_url)
             print(
-                f"Dry run OK: image_url={validated_url} caption_length={len(caption)}"
+                f"Dry run OK: image_url={validated_url} "
+                f"caption_length={len(caption)} "
+                f"alt_text_length={len(args.alt_text or '')} "
+                f"has_first_comment={bool((args.first_comment or '').strip())}"
             )
             return 0
 
         result = publish_image(
             image_url=image_url,
             caption=caption,
+            alt_text=args.alt_text,
+            first_comment=args.first_comment,
             env_path=args.env_file,
             wait_for_ready=not args.no_wait,
             poll_timeout=args.poll_timeout,
@@ -1395,7 +1486,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Published successfully! creation_id={result['creation_id']} "
-        f"media_id={result['media_id']}"
+        f"media_id={result['media_id']} "
+        f"first_comment_status={result.get('first_comment_status')}"
     )
     return 0
 
