@@ -5,6 +5,37 @@ on:
     # 04:30 UTC = 10:00 AM IST every day
     - cron: '30 4 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode: topics queue or manual URL/caption'
+        type: choice
+        options:
+          - topics
+          - manual
+        default: topics
+        required: false
+      image_url:
+        description: 'Manual mode only: public HTTPS JPEG URL (defaults to test.jpg)'
+        type: string
+        default: ''
+        required: false
+      caption:
+        description: 'Manual mode only: Instagram caption (defaults to test caption)'
+        type: string
+        default: ''
+        required: false
+      dry_run:
+        description: 'Validate and preview without publishing or committing changes'
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-ig-post
+  cancel-in-progress: false
 
 jobs:
   post:
@@ -12,19 +43,120 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
-        run: pip install requests python-dotenv
+        run: pip install -r requirements.txt
 
-      - name: Publish to Instagram
+      - name: Publish manual post to Instagram
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'manual' }}
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          INPUT_IMAGE_URL: ${{ inputs.image_url }}
+          INPUT_CAPTION: ${{ inputs.caption }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          python publish_ig.py "https://raw.githubusercontent.com/krsna2004/ig-autoposter/main/test.png
-          " "Test post from GitHub Actions"
+          IMAGE_URL="${INPUT_IMAGE_URL}"
+          if [ -z "${IMAGE_URL}" ]; then
+            IMAGE_URL="https://raw.githubusercontent.com/${REPO_NAME}/${REF_NAME}/test.jpg"
+          fi
+          CAPTION="${INPUT_CAPTION}"
+          if [ -z "${CAPTION}" ]; then
+            CAPTION="Test post from GitHub Actions"
+          fi
+          ARGS=(--image-url "${IMAGE_URL}" --caption "${CAPTION}")
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python publish_ig.py "${ARGS[@]}"
+
+      - name: Prepare next pending topic
+        id: prepare
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'manual' }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python publish_ig.py \
+            --topics-file topics.json \
+            --media-dir media \
+            --repo "${REPO_NAME}" \
+            --ref "${COMMIT_SHA}" \
+            --prepare-only \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Commit and push prepared image asset
+        id: push_asset
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' && steps.prepare.outputs.needs_asset_push == 'true' && inputs.dry_run != true }}
+        env:
+          ASSET_REL_PATH: ${{ steps.prepare.outputs.asset_rel_path }}
+          TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${ASSET_REL_PATH}"
+          if git diff --cached --quiet; then
+            echo "No new asset changes to commit."
+          else
+            git commit -m "Add prepared media for ${TOPIC_ID} [skip ci]"
+            git pull --rebase origin "${REF_NAME}"
+            git push origin "HEAD:${REF_NAME}"
+          fi
+          ASSET_SHA="$(git rev-parse HEAD)"
+          echo "image_url=https://raw.githubusercontent.com/${REPO_NAME}/${ASSET_SHA}/${ASSET_REL_PATH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish topic to Instagram
+        id: publish
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' }}
+        env:
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
+          PUSHED_IMAGE_URL: ${{ steps.push_asset.outputs.image_url }}
+          PREPARED_IMAGE_URL: ${{ steps.prepare.outputs.image_url }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          FINAL_IMAGE_URL="${PUSHED_IMAGE_URL:-${PREPARED_IMAGE_URL}}"
+          ARGS=(
+            --topics-file topics.json
+            --media-dir media
+            --topic-id "${TOPIC_ID}"
+            --github-output "${GITHUB_OUTPUT}"
+          )
+          if [ -n "${FINAL_IMAGE_URL}" ]; then
+            ARGS+=(--image-url "${FINAL_IMAGE_URL}")
+          fi
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python publish_ig.py "${ARGS[@]}"
+
+      - name: Commit updated topics.json
+        id: commit_topics
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' && inputs.dry_run != true }}
+        env:
+          TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
+          POST_ID: ${{ steps.publish.outputs.post_id }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- topics.json
+          git commit -m "Mark ${TOPIC_ID} as posted (post_id=${POST_ID}) [skip ci]"
+          git pull --rebase origin "${REF_NAME}"
+          git push origin "HEAD:${REF_NAME}"

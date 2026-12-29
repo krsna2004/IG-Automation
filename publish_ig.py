@@ -1,34 +1,193 @@
 #!/usr/bin/env python3
-"""Publish an image post to Instagram via the Meta Graph API v21.0.
+"""Publish image posts to Instagram via the Meta Graph API.
 
-Loads ``IG_USER_ID`` and ``IG_ACCESS_TOKEN`` from ``.env`` and executes the
-two-step Content Publishing flow:
-  1. ``POST /{ig-user-id}/media`` to create a media container.
-  2. Poll container status until ``FINISHED``.
-  3. ``POST /{ig-user-id}/media_publish`` to publish the container.
+Supports two modes:
+  1. Direct mode: pass ``--image-url`` and ``--caption`` (or positional equivalents).
+  2. Queue mode: pass ``--topics-file topics.json`` to select the next ``pending``
+     topic, resolve or generate its caption and Instagram-compliant JPEG image,
+     publish it, and mark it ``posted`` with the returned ``post_id``.
+
+Credentials (``IG_USER_ID`` and ``IG_ACCESS_TOKEN``) are loaded from ``.env``
+or process environment variables. Optional secrets:
+  - ``GEMINI_API_KEY``: generate captions when a topic's ``caption`` is empty.
+  - ``HF_TOKEN``: generate images from ``image_prompt`` via Hugging Face Inference
+    Router (falls back to the built-in Pillow branded card generator on error).
+  - ``IG_GRAPH_API_VERSION``: override default Graph API version (``v26.0``).
+  - ``IG_GRAPH_API_HOST``: override Graph API host auto-detection.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import os
-import sys
-import time
 from pathlib import Path
+import re
+import sys
+import textwrap
+import time
 from typing import Any
 
 import requests
 from dotenv import load_dotenv
 
-GRAPH_API_VERSION = "v21.0"
+DEFAULT_GRAPH_API_VERSION = "v26.0"
+GRAPH_API_VERSION = (
+    os.getenv("IG_GRAPH_API_VERSION", DEFAULT_GRAPH_API_VERSION).strip()
+    or DEFAULT_GRAPH_API_VERSION
+)
 GRAPH_API_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 60.0
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+TARGET_MAX_JPEG_BYTES = int(7.5 * 1024 * 1024)
+MIN_IMAGE_WIDTH = 320
+MAX_IMAGE_WIDTH = 1440
+PREFERRED_UPSCALE_WIDTH = 600
+TARGET_SCALED_WIDTH = 1080
+MIN_ASPECT_RATIO = 0.8   # 4:5 portrait
+MAX_ASPECT_RATIO = 1.91  # 1.91:1 landscape
+MAX_CAPTION_LENGTH = 2200
+MAX_HASHTAGS = 30
+PUBLISH_RETRY_ATTEMPTS = 3
+PUBLISH_RETRY_DELAY_SECONDS = 3.0
+SUPPORTED_MEDIA_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+CARD_SIZE = 1080
+FONT_CANDIDATES_BOLD = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+)
+FONT_CANDIDATES_REGULAR = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+)
+HF_IMAGE_MODEL_URL = (
+    "https://router.huggingface.co/hf-inference/models/"
+    "black-forest-labs/FLUX.1-schnell"
+)
+GEMINI_MODEL_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-2.5-flash:generateContent"
+)
 
 
 class InstagramAPIError(RuntimeError):
     """Raised when the Meta Graph API returns an error response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        subcode: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.subcode = subcode
+
+
+def resolve_graph_api_base_url(
+    access_token: str,
+    api_version: str | None = None,
+) -> str:
+    """Resolve the Meta Graph API base URL for the given token and version."""
+    version = (
+        api_version
+        or os.getenv("IG_GRAPH_API_VERSION", DEFAULT_GRAPH_API_VERSION)
+    ).strip() or DEFAULT_GRAPH_API_VERSION
+
+    host_override = os.getenv("IG_GRAPH_API_HOST", "").strip().rstrip("/")
+    if host_override:
+        if not host_override.startswith(("http://", "https://")):
+            host_override = f"https://{host_override}"
+        host = host_override
+    elif access_token.startswith(("IGAA", "IGQV")):
+        host = "https://graph.instagram.com"
+    else:
+        host = "https://graph.facebook.com"
+
+    return f"{host}/{version}"
+
+
+def validate_public_image_url(
+    image_url: str,
+    timeout: int = 15,
+    retries: int = 5,
+    retry_delay: float = 3.0,
+) -> str:
+    """Validate that image_url is a clean public HTTPS URL serving a JPEG <= 8 MB."""
+    cleaned = image_url.strip()
+    if not cleaned:
+        raise ValueError("Image URL cannot be empty.")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(
+            f"Image URL must not contain whitespace or newlines: {cleaned!r}"
+        )
+    if not cleaned.startswith("https://"):
+        raise ValueError(f"Image URL must start with https://: {cleaned!r}")
+
+    last_error: Exception | None = None
+    total_attempts = max(1, retries)
+
+    for attempt in range(1, total_attempts + 1):
+        try:
+            response = requests.head(cleaned, allow_redirects=True, timeout=timeout)
+            if response.status_code == 405:
+                response.close()
+                response = requests.get(
+                    cleaned, allow_redirects=True, stream=True, timeout=timeout
+                )
+            try:
+                status = response.status_code
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                content_length_raw = response.headers.get("Content-Length")
+            finally:
+                response.close()
+
+            if status in (404, 429, 500, 502, 503, 504) and attempt < total_attempts:
+                last_error = ValueError(f"Image URL returned HTTP {status}: {cleaned}")
+                time.sleep(retry_delay)
+                continue
+
+            if status != 200:
+                raise ValueError(
+                    f"Image URL returned HTTP {status} (expected 200): {cleaned}"
+                )
+
+            if content_type not in ("image/jpeg", "image/jpg"):
+                raise ValueError(
+                    f"Image URL must serve image/jpeg (got Content-Type={content_type!r}): "
+                    f"{cleaned}. Instagram Feed API requires JPEG format."
+                )
+
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw)
+                except ValueError:
+                    content_length = 0
+                if content_length > MAX_IMAGE_BYTES:
+                    raise ValueError(
+                        f"Image exceeds Instagram's 8 MB limit ({content_length} bytes): {cleaned}"
+                    )
+
+            return cleaned
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt < total_attempts:
+                time.sleep(retry_delay)
+                continue
+            raise ValueError(f"Failed to reach image URL {cleaned}: {exc}") from exc
+
+    raise ValueError(f"Failed to validate image URL {cleaned}: {last_error}")
 
 
 def load_credentials(env_path: Path | None = None) -> tuple[str, str]:
@@ -83,7 +242,7 @@ def _parse_graph_response(response: requests.Response) -> dict[str, Any]:
         if fbtrace_id:
             details += f", fbtrace_id={fbtrace_id}"
         details += f"): {message}"
-        raise InstagramAPIError(details)
+        raise InstagramAPIError(details, code=code, subcode=subcode)
 
     return payload
 
@@ -96,7 +255,8 @@ def create_media_container(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """Step 1: Create an Instagram image media container via POST /{id}/media."""
-    url = f"{GRAPH_API_BASE_URL}/{ig_user_id}/media"
+    base_url = resolve_graph_api_base_url(access_token)
+    url = f"{base_url}/{ig_user_id}/media"
     data = {
         "image_url": image_url,
         "caption": caption,
@@ -121,7 +281,8 @@ def wait_for_container_ready(
     request_timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> None:
     """Poll GET /{creation_id}?fields=status_code,status until FINISHED."""
-    url = f"{GRAPH_API_BASE_URL}/{creation_id}"
+    base_url = resolve_graph_api_base_url(access_token)
+    url = f"{base_url}/{creation_id}"
     headers = {"Authorization": f"Bearer {access_token}"}
     params = {"fields": "status_code,status"}
     deadline = time.monotonic() + poll_timeout
@@ -133,7 +294,10 @@ def wait_for_container_ready(
         payload = _parse_graph_response(response)
         status_code = str(payload.get("status_code", "")).upper()
 
-        if status_code in ("FINISHED", "PUBLISHED", ""):
+        if status_code == "":
+            time.sleep(3.0)
+            return
+        if status_code in ("FINISHED", "PUBLISHED"):
             return
         if status_code in ("ERROR", "EXPIRED"):
             raise InstagramAPIError(
@@ -153,15 +317,32 @@ def publish_media_container(
     access_token: str,
     creation_id: str,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_retries: int = PUBLISH_RETRY_ATTEMPTS,
+    retry_delay: float = PUBLISH_RETRY_DELAY_SECONDS,
 ) -> str:
     """Step 2: Publish a ready media container via POST /{id}/media_publish."""
-    url = f"{GRAPH_API_BASE_URL}/{ig_user_id}/media_publish"
+    base_url = resolve_graph_api_base_url(access_token)
+    url = f"{base_url}/{ig_user_id}/media_publish"
     data = {
         "creation_id": creation_id,
         "access_token": access_token,
     }
-    response = requests.post(url, data=data, timeout=timeout)
-    payload = _parse_graph_response(response)
+
+    for attempt in range(max_retries + 1):
+        response = requests.post(url, data=data, timeout=timeout)
+        try:
+            payload = _parse_graph_response(response)
+            break
+        except InstagramAPIError as exc:
+            is_not_ready = (
+                exc.code == 9007
+                or exc.subcode == 2207027
+                or "not ready to be published" in str(exc).lower()
+            )
+            if is_not_ready and attempt < max_retries:
+                time.sleep(retry_delay)
+                continue
+            raise
 
     media_id = payload.get("id")
     if not media_id:
@@ -181,12 +362,13 @@ def publish_image(
     poll_timeout: float = DEFAULT_POLL_TIMEOUT_SECONDS,
 ) -> dict[str, str]:
     """End-to-end helper to create and publish an Instagram image post."""
+    validated_url = validate_public_image_url(image_url)
     ig_user_id, access_token = load_credentials(env_path=env_path)
 
     creation_id = create_media_container(
         ig_user_id=ig_user_id,
         access_token=access_token,
-        image_url=image_url,
+        image_url=validated_url,
         caption=caption,
     )
 
@@ -207,21 +389,804 @@ def publish_image(
     return {"creation_id": creation_id, "media_id": media_id}
 
 
+# ---------------------------------------------------------------------------
+# Topics queue, caption resolution, image compliance & card generation
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_topic_id(topic_id: str) -> str:
+    """Validate and sanitize a topic id for safe use in generated filenames."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(topic_id).strip()).strip(".-")
+    if not cleaned:
+        raise ValueError(f"Invalid topic id: {topic_id!r}")
+    return cleaned
+
+
+def load_topics(topics_path: Path) -> dict[str, Any]:
+    """Load and lightly validate topics.json."""
+    data = json.loads(topics_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("topics"), list):
+        raise ValueError(
+            f"Invalid topics file structure in {topics_path}: expected object with 'topics' list."
+        )
+    return data
+
+
+def save_topics(topics_path: Path, data: dict[str, Any]) -> None:
+    """Persist topics.json formatted cleanly in UTF-8 with a trailing newline."""
+    topics_path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    topics_path.write_text(serialized, encoding="utf-8")
+
+
+def find_next_pending_topic(
+    data: dict[str, Any],
+    topic_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the requested pending topic by id, or the first pending topic."""
+    for topic in data.get("topics", []):
+        if not isinstance(topic, dict):
+            continue
+        if topic.get("status") != "pending":
+            continue
+        if topic_id is not None and topic.get("id") != topic_id:
+            continue
+        return topic
+    return None
+
+
+def _trim_caption(caption: str) -> str:
+    """Ensure caption respects Instagram's 2200-char and 30-hashtag limits."""
+    text = caption.strip()
+    seen_hashtags = 0
+
+    def _keep_hashtag(match: re.Match[str]) -> str:
+        nonlocal seen_hashtags
+        seen_hashtags += 1
+        return match.group(0) if seen_hashtags <= MAX_HASHTAGS else ""
+
+    text = re.sub(r"(?<!\w)#[A-Za-z0-9_]+", _keep_hashtag, text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    if len(text) > MAX_CAPTION_LENGTH:
+        text = text[: MAX_CAPTION_LENGTH - 1].rstrip() + "…"
+    return text
+
+
+def _build_slug_tag(value: str) -> str:
+    words = re.findall(r"[A-Za-z0-9]+", value)
+    return "".join(w.capitalize() for w in words)
+
+
+def resolve_caption(topic: dict[str, Any], brand: str = "The Kisan Store") -> str:
+    """Resolve a post caption: existing caption -> optional Gemini -> fallback template."""
+    existing = str(topic.get("caption") or "").strip()
+    if existing:
+        return _trim_caption(existing)
+
+    title = str(topic.get("title") or "Daily Farm Update").strip()
+    category = str(topic.get("category") or "Agriculture & Rural Essentials").strip()
+
+    gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_api_key:
+        prompt = (
+            f"Write an engaging, practical Instagram caption (under 150 words) for "
+            f"{brand} (@thekisanstore), an agricultural & hardware store serving "
+            f"Indian farmers.\n"
+            f"Topic title: {title}\n"
+            f"Category: {category}\n"
+            "End with a short call to action and 6-8 relevant hashtags. "
+            "Return only the caption text."
+        )
+        try:
+            resp = requests.post(
+                GEMINI_MODEL_URL,
+                headers={"x-goog-api-key": gemini_api_key},
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=DEFAULT_TIMEOUT_SECONDS,
+            )
+            if resp.ok:
+                payload = resp.json()
+                candidates = payload.get("candidates") or []
+                parts = (
+                    candidates[0].get("content", {}).get("parts", [])
+                    if candidates
+                    else []
+                )
+                generated = "".join(str(p.get("text", "")) for p in parts).strip()
+                if generated:
+                    return _trim_caption(generated)
+            else:
+                print(
+                    f"Warning: Gemini caption generation returned HTTP {resp.status_code}; "
+                    "falling back to template caption.",
+                    file=sys.stderr,
+                )
+        except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+            print(
+                f"Warning: Gemini caption generation failed ({exc}); "
+                "falling back to template caption.",
+                file=sys.stderr,
+            )
+
+    brand_tag = _build_slug_tag(brand) or "TheKisanStore"
+    category_tag = _build_slug_tag(category)
+    hashtags = [
+        f"#{brand_tag}",
+        "#IndianFarmers",
+        "#Kisan",
+        "#AgricultureIndia",
+        "#SmartFarming",
+        "#AgriIndia",
+    ]
+    if category_tag and f"#{category_tag}" not in hashtags:
+        hashtags.insert(1, f"#{category_tag}")
+
+    fallback = (
+        f"{title}\n\n"
+        f"{category} tips and trusted essentials from {brand}. "
+        f"Visit {brand} or message us to learn more about reliable solutions "
+        "for your farm and home.\n\n"
+        + " ".join(hashtags[:MAX_HASHTAGS])
+    )
+    return _trim_caption(fallback)
+
+
+def is_instagram_compliant_jpeg(image_path: Path) -> bool:
+    """Return True if image_path already satisfies Instagram Feed API JPEG specs."""
+    if not image_path.is_file():
+        return False
+    if image_path.stat().st_size > MAX_IMAGE_BYTES:
+        return False
+
+    from PIL import Image
+
+    try:
+        with Image.open(image_path) as im:
+            if im.format != "JPEG":
+                return False
+            if im.mode != "RGB":
+                return False
+            exif = im.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            if orientation != 1:
+                return False
+            width, height = im.size
+            if width < MIN_IMAGE_WIDTH or width > MAX_IMAGE_WIDTH or height <= 0:
+                return False
+            ratio = width / height
+            if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
+                return False
+    except OSError:
+        return False
+
+    return True
+
+
+def _convert_to_rgb(im: Any) -> Any:
+    """Convert any PIL image mode to RGB, compositing transparency onto white."""
+    from PIL import Image
+
+    if im.mode == "RGB":
+        return im
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[-1])
+        return background
+    return im.convert("RGB")
+
+
+def _crop_to_aspect_range(im: Any) -> Any:
+    """Center-crop image if its aspect ratio falls outside [4:5, 1.91:1]."""
+    width, height = im.size
+    ratio = width / height
+    if ratio < MIN_ASPECT_RATIO:
+        target_height = max(1, int(round(width / MIN_ASPECT_RATIO)))
+        top = max(0, (height - target_height) // 2)
+        return im.crop((0, top, width, top + target_height))
+    if ratio > MAX_ASPECT_RATIO:
+        target_width = max(1, int(round(height * MAX_ASPECT_RATIO)))
+        left = max(0, (width - target_width) // 2)
+        return im.crop((left, 0, left + target_width, height))
+    return im
+
+
+def normalize_image_to_jpeg(src_path: Path, dst_path: Path) -> Path:
+    """Normalize an image into an Instagram-compliant baseline sRGB JPEG."""
+    from PIL import Image, ImageOps
+
+    with Image.open(src_path) as raw_im:
+        im = ImageOps.exif_transpose(raw_im)
+        rgb = _convert_to_rgb(im)
+        cropped = _crop_to_aspect_range(rgb)
+
+        width, height = cropped.size
+        if width > MAX_IMAGE_WIDTH:
+            scale = TARGET_SCALED_WIDTH / width
+            new_size = (TARGET_SCALED_WIDTH, max(1, int(round(height * scale))))
+            cropped = cropped.resize(new_size, Image.Resampling.LANCZOS)
+        elif width < PREFERRED_UPSCALE_WIDTH:
+            scale = PREFERRED_UPSCALE_WIDTH / width
+            new_size = (PREFERRED_UPSCALE_WIDTH, max(1, int(round(height * scale))))
+            cropped = cropped.resize(new_size, Image.Resampling.LANCZOS)
+
+        # Guard against rare rounding nudging ratio slightly past bounds.
+        cropped = _crop_to_aspect_range(cropped)
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        for quality in (90, 82, 74, 65, 55):
+            cropped.save(
+                dst_path,
+                format="JPEG",
+                quality=quality,
+                optimize=True,
+                progressive=False,
+            )
+            if dst_path.stat().st_size <= TARGET_MAX_JPEG_BYTES:
+                break
+
+    if dst_path.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"Normalized JPEG still exceeds Instagram's 8 MB limit: {dst_path}"
+        )
+    return dst_path
+
+
+def find_prepared_media_file(
+    topic: dict[str, Any],
+    media_dir: Path,
+    repo_root: Path,
+) -> Path | None:
+    """Locate a pre-uploaded image for the topic."""
+    explicit_path = str(topic.get("image_path") or "").strip()
+    if explicit_path:
+        candidate = Path(explicit_path)
+        if not candidate.is_absolute():
+            candidate = repo_root / candidate
+        if candidate.is_file():
+            return candidate
+
+    topic_id = str(topic.get("id") or "").strip()
+    if not topic_id or not media_dir.is_dir():
+        return None
+
+    target_stem = topic_id.lower()
+    matches: list[Path] = []
+    for entry in sorted(media_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if (
+            entry.stem.lower() == target_stem
+            and entry.suffix.lower() in SUPPORTED_MEDIA_EXTENSIONS
+        ):
+            matches.append(entry)
+
+    # Prefer JPEG files if multiple extensions exist.
+    matches.sort(
+        key=lambda p: SUPPORTED_MEDIA_EXTENSIONS.index(p.suffix.lower())
+    )
+    return matches[0] if matches else None
+
+
+def _load_font(candidates: tuple[str, ...], size: int) -> Any:
+    """Load the first available TrueType font, falling back to Pillow default."""
+    from PIL import ImageFont
+
+    for font_path in candidates:
+        if Path(font_path).is_file():
+            return ImageFont.truetype(font_path, size=size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _measure_text(draw: Any, text: str, font: Any) -> tuple[int, int]:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def _wrap_text_to_width(
+    draw: Any,
+    text: str,
+    font: Any,
+    max_width: int,
+    max_lines: int | None = None,
+) -> list[str]:
+    """Wrap text by pixel width using font.getbbox measurements."""
+    words = text.split()
+    if not words:
+        return []
+
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        width, _ = _measure_text(draw, candidate, font)
+        if width <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+            if max_lines is not None and len(lines) >= max_lines:
+                break
+
+    if max_lines is None or len(lines) < max_lines:
+        lines.append(current)
+
+    if max_lines is not None and len(lines) == max_lines:
+        joined_words = " ".join(lines).split()
+        if len(joined_words) < len(words):
+            last = lines[-1].rstrip(".,;:—- ")
+            while last and _measure_text(draw, last + "…", font)[0] > max_width:
+                if " " in last:
+                    last = last.rsplit(" ", 1)[0].rstrip(".,;:—- ")
+                else:
+                    last = last[:-1]
+            lines[-1] = f"{last}…" if last else "…"
+
+    return lines
+
+
+def _extract_caption_excerpt(caption: str) -> str:
+    """Return the main body text of a caption without trailing hashtag lines."""
+    body_lines: list[str] = []
+    for raw_line in caption.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if body_lines:
+                break
+            continue
+        if stripped.startswith("#"):
+            break
+        # Strip inline trailing hashtags if any
+        cleaned = re.sub(r"\s*#[A-Za-z0-9_]+", "", stripped).strip()
+        if cleaned:
+            body_lines.append(cleaned)
+    return " ".join(body_lines)
+
+
+def _try_hf_generate_image(prompt: str, dst_path: Path, hf_token: str) -> bool:
+    """Attempt optional image generation via Hugging Face Inference Router."""
+    tmp_path = dst_path.with_suffix(".hf_tmp")
+    try:
+        resp = requests.post(
+            HF_IMAGE_MODEL_URL,
+            headers={"Authorization": f"Bearer {hf_token}"},
+            json={"inputs": prompt},
+            timeout=90,
+        )
+        if not resp.ok or not resp.content:
+            print(
+                f"Warning: HF image generation returned HTTP {resp.status_code}; "
+                "falling back to branded Pillow card.",
+                file=sys.stderr,
+            )
+            return False
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if not content_type.startswith("image/"):
+            print(
+                f"Warning: HF image generation returned non-image Content-Type={content_type!r}; "
+                "falling back to branded Pillow card.",
+                file=sys.stderr,
+            )
+            return False
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_bytes(resp.content)
+        normalize_image_to_jpeg(tmp_path, dst_path)
+        return True
+    except (requests.RequestException, OSError, ValueError) as exc:
+        print(
+            f"Warning: HF image generation failed ({exc}); "
+            "falling back to branded Pillow card.",
+            file=sys.stderr,
+        )
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def generate_branded_card_jpeg(
+    topic: dict[str, Any],
+    brand: str,
+    dst_path: Path,
+) -> Path:
+    """Generate a 1080x1080 branded JPEG card for The Kisan Store.
+
+    If ``HF_TOKEN`` is set and the topic defines ``image_prompt``, attempts
+    Hugging Face Inference Router generation first and falls back to Pillow.
+    """
+    hf_token = os.getenv("HF_TOKEN", "").strip()
+    image_prompt = str(topic.get("image_prompt") or "").strip()
+    if hf_token and image_prompt:
+        if _try_hf_generate_image(image_prompt, dst_path, hf_token):
+            return dst_path
+
+    from PIL import Image, ImageDraw
+
+    bg_dark = (22, 58, 36)      # #163A24
+    bg_inner = (30, 77, 48)     # #1E4D30
+    accent_gold = (224, 164, 59)  # #E0A43B
+    gold_soft = (238, 198, 118)
+    cream = (244, 239, 230)     # #F4EFE6
+    white = (255, 255, 255)
+    muted_green = (196, 219, 202)
+    pill_bg = (224, 164, 59)
+    pill_text = (22, 58, 36)
+
+    canvas = Image.new("RGB", (CARD_SIZE, CARD_SIZE), bg_dark)
+    draw = ImageDraw.Draw(canvas)
+
+    # Top and bottom harvest-gold accent bars.
+    draw.rectangle([0, 0, CARD_SIZE, 18], fill=accent_gold)
+    draw.rectangle([0, CARD_SIZE - 18, CARD_SIZE, CARD_SIZE], fill=accent_gold)
+
+    # Decorative subtle concentric arcs in background corner for depth.
+    draw.ellipse([720, -180, 1280, 380], outline=(38, 92, 58), width=4)
+    draw.ellipse([780, -120, 1220, 320], outline=(46, 108, 68), width=2)
+    draw.ellipse([-220, 740, 340, 1300], outline=(38, 92, 58), width=4)
+
+    # Layered inner card frame.
+    margin = 58
+    draw.rounded_rectangle(
+        [margin, margin + 8, CARD_SIZE - margin, CARD_SIZE - margin - 8],
+        radius=28,
+        fill=bg_inner,
+        outline=accent_gold,
+        width=3,
+    )
+
+    content_left = 114
+    content_right = CARD_SIZE - 114
+    content_width = content_right - content_left
+
+    # Top brand pill badge.
+    brand_font = _load_font(FONT_CANDIDATES_BOLD, 28)
+    brand_label = (brand or "The Kisan Store").upper()
+    bw, bh = _measure_text(draw, brand_label, brand_font)
+    pill_pad_x, pill_pad_y = 28, 14
+    pill_x1 = content_left
+    pill_y1 = 118
+    pill_x2 = min(content_right, pill_x1 + bw + pill_pad_x * 2)
+    pill_y2 = pill_y1 + bh + pill_pad_y * 2
+    draw.rounded_rectangle(
+        [pill_x1, pill_y1, pill_x2, pill_y2],
+        radius=(pill_y2 - pill_y1) // 2,
+        fill=pill_bg,
+    )
+    draw.text(
+        (pill_x1 + pill_pad_x, pill_y1 + pill_pad_y - 2),
+        brand_label,
+        font=brand_font,
+        fill=pill_text,
+    )
+
+    # Category tag badge.
+    category = str(topic.get("category") or "FARMING ESSENTIALS").strip().upper()
+    cat_font = _load_font(FONT_CANDIDATES_BOLD, 22)
+    cat_lines = _wrap_text_to_width(draw, category, cat_font, content_width - 36, max_lines=1)
+    cat_text = cat_lines[0] if cat_lines else "FARMING ESSENTIALS"
+    cw, ch = _measure_text(draw, cat_text, cat_font)
+    cat_y1 = pill_y2 + 34
+    cat_y2 = cat_y1 + ch + 20
+    draw.rounded_rectangle(
+        [content_left, cat_y1, content_left + cw + 36, cat_y2],
+        radius=10,
+        outline=gold_soft,
+        width=2,
+    )
+    draw.text(
+        (content_left + 18, cat_y1 + 9),
+        cat_text,
+        font=cat_font,
+        fill=gold_soft,
+    )
+
+    # Title (auto-scaled to prevent clipping/overflow).
+    title = str(topic.get("title") or "Healthy Crops, Strong Harvest").strip()
+    title_top = cat_y2 + 44
+    max_title_height = 285
+    title_font = _load_font(FONT_CANDIDATES_BOLD, 66)
+    title_lines: list[str] = []
+    line_step = 78
+
+    for font_size in (66, 58, 52, 46, 40):
+        candidate_font = _load_font(FONT_CANDIDATES_BOLD, font_size)
+        wrapped = _wrap_text_to_width(draw, title, candidate_font, content_width, max_lines=4)
+        _, sample_h = _measure_text(draw, "Ag", candidate_font)
+        step = int(sample_h * 1.24)
+        total_h = len(wrapped) * step
+        title_font = candidate_font
+        title_lines = wrapped
+        line_step = step
+        if total_h <= max_title_height:
+            break
+
+    y = title_top
+    for line in title_lines:
+        draw.text((content_left, y), line, font=title_font, fill=white)
+        y += line_step
+
+    # Gold divider rule below title.
+    divider_y = y + 24
+    draw.rectangle([content_left, divider_y, content_left + 140, divider_y + 6], fill=accent_gold)
+
+    # Excerpt from resolved caption body.
+    resolved_caption = resolve_caption(topic, brand)
+    excerpt = _extract_caption_excerpt(resolved_caption)
+    if not excerpt:
+        excerpt = textwrap.shorten(
+            f"Trusted quality farm and home essentials from {brand}.",
+            width=160,
+            placeholder="…",
+        )
+
+    footer_line_y = CARD_SIZE - 152
+    excerpt_top = divider_y + 40
+    avail_excerpt_h = max(80, footer_line_y - 34 - excerpt_top)
+    body_font = _load_font(FONT_CANDIDATES_REGULAR, 31)
+    body_lines: list[str] = []
+    body_step = 42
+
+    for body_size in (31, 28, 25):
+        candidate_body_font = _load_font(FONT_CANDIDATES_REGULAR, body_size)
+        _, bh_sample = _measure_text(draw, "Ag", candidate_body_font)
+        step = int(bh_sample * 1.38)
+        max_lines = max(2, avail_excerpt_h // step)
+        wrapped_body = _wrap_text_to_width(
+            draw, excerpt, candidate_body_font, content_width, max_lines=max_lines
+        )
+        body_font = candidate_body_font
+        body_lines = wrapped_body
+        body_step = step
+        if len(wrapped_body) * step <= avail_excerpt_h:
+            break
+
+    by = excerpt_top
+    for line in body_lines:
+        draw.text((content_left, by), line, font=body_font, fill=cream)
+        by += body_step
+
+    # Bottom footer divider and handle.
+    draw.line(
+        [(content_left, footer_line_y), (content_right, footer_line_y)],
+        fill=(64, 118, 82),
+        width=2,
+    )
+    handle_font = _load_font(FONT_CANDIDATES_BOLD, 30)
+    tagline_font = _load_font(FONT_CANDIDATES_REGULAR, 24)
+    draw.text((content_left, footer_line_y + 24), "@thekisanstore", font=handle_font, fill=accent_gold)
+
+    tagline = "Quality Inputs • Better Yields"
+    tw, _ = _measure_text(draw, tagline, tagline_font)
+    draw.text(
+        (content_right - tw, footer_line_y + 29),
+        tagline,
+        font=tagline_font,
+        fill=muted_green,
+    )
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(
+        dst_path,
+        format="JPEG",
+        quality=92,
+        optimize=True,
+        progressive=False,
+    )
+    return dst_path
+
+
+def _to_repo_relative_posix(path: Path, repo_root: Path) -> str:
+    resolved_root = repo_root.resolve()
+    resolved_path = path.resolve()
+    try:
+        return resolved_path.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return path.as_posix().lstrip("./")
+
+
+def prepare_topic(
+    topics_path: Path,
+    media_dir: Path,
+    repo: str,
+    ref: str,
+    topic_id: str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Select the next pending topic and resolve/prepare its caption and image."""
+    root = (repo_root or topics_path.resolve().parent).resolve()
+    data = load_topics(topics_path)
+    brand = str(data.get("brand") or "The Kisan Store").strip()
+    topic = find_next_pending_topic(data, topic_id=topic_id)
+    if topic is None:
+        return {"has_pending": False}
+
+    raw_id = str(topic.get("id") or "").strip()
+    safe_id = _sanitize_topic_id(raw_id)
+    title = str(topic.get("title") or "").strip()
+    caption = resolve_caption(topic, brand)
+
+    existing_url = str(topic.get("image_url") or "").strip()
+    if existing_url.startswith("https://"):
+        return {
+            "has_pending": True,
+            "topic_id": raw_id,
+            "title": title,
+            "caption": caption,
+            "image_url": existing_url,
+            "asset_rel_path": "",
+            "needs_asset_push": False,
+            "source": "image_url",
+        }
+
+    prepared_file = find_prepared_media_file(topic, media_dir=media_dir, repo_root=root)
+    generated_dst = media_dir / "generated" / f"{safe_id}.jpg"
+
+    if prepared_file is not None:
+        if is_instagram_compliant_jpeg(prepared_file):
+            rel_path = _to_repo_relative_posix(prepared_file, root)
+            raw_url = (
+                f"https://raw.githubusercontent.com/{repo}/{ref}/{rel_path}"
+                if repo and ref
+                else ""
+            )
+            return {
+                "has_pending": True,
+                "topic_id": raw_id,
+                "title": title,
+                "caption": caption,
+                "image_url": raw_url,
+                "asset_rel_path": rel_path,
+                "needs_asset_push": False,
+                "source": "prepared_media",
+            }
+
+        normalize_image_to_jpeg(prepared_file, generated_dst)
+        rel_path = _to_repo_relative_posix(generated_dst, root)
+        return {
+            "has_pending": True,
+            "topic_id": raw_id,
+            "title": title,
+            "caption": caption,
+            "image_url": "",
+            "asset_rel_path": rel_path,
+            "needs_asset_push": True,
+            "source": "normalized_media",
+        }
+
+    generate_branded_card_jpeg(topic, brand, generated_dst)
+    rel_path = _to_repo_relative_posix(generated_dst, root)
+    return {
+        "has_pending": True,
+        "topic_id": raw_id,
+        "title": title,
+        "caption": caption,
+        "image_url": "",
+        "asset_rel_path": rel_path,
+        "needs_asset_push": True,
+        "source": "generated_card",
+    }
+
+
+def mark_topic_posted(
+    topics_path: Path,
+    topic_id: str,
+    post_id: str,
+    image_url: str,
+    caption: str,
+) -> dict[str, Any]:
+    """Update a topic's status to posted and persist topics.json."""
+    data = load_topics(topics_path)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    matched: dict[str, Any] | None = None
+
+    for topic in data.get("topics", []):
+        if isinstance(topic, dict) and topic.get("id") == topic_id:
+            topic["status"] = "posted"
+            topic["post_id"] = str(post_id)
+            topic["media_id"] = str(post_id)
+            topic["published_at"] = timestamp
+            topic["image_url"] = image_url
+            topic["caption"] = caption
+            matched = topic
+            break
+
+    if matched is None:
+        raise ValueError(f"Topic id {topic_id!r} not found in {topics_path}.")
+
+    save_topics(topics_path, data)
+    return matched
+
+
+def write_github_output(output_path: Path, values: dict[str, str]) -> None:
+    """Append safe single-line key=value outputs for GitHub Actions."""
+    lines: list[str] = []
+    for key, value in values.items():
+        clean_value = str(value).replace("\r", " ").replace("\n", " ")
+        lines.append(f"{key}={clean_value}\n")
+    with output_path.open("a", encoding="utf-8") as fh:
+        fh.writelines(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Publish an image URL + caption to Instagram via Meta Graph API v21.0."
+            "Publish an image URL + caption or the next pending topic from "
+            "topics.json to Instagram via Meta Graph API."
         )
     )
     parser.add_argument(
+        "positional_image_url",
+        nargs="?",
+        metavar="IMAGE_URL",
+        help="Optional positional HTTPS URL of the JPEG image to publish.",
+    )
+    parser.add_argument(
+        "positional_caption",
+        nargs="?",
+        metavar="CAPTION",
+        help="Optional positional caption text for the Instagram post.",
+    )
+    parser.add_argument(
         "--image-url",
-        required=True,
-        help="Publicly accessible HTTPS URL of the JPEG/PNG image to publish.",
+        dest="image_url",
+        default=None,
+        help="Publicly accessible HTTPS URL of the JPEG image to publish.",
     )
     parser.add_argument(
         "--caption",
-        required=True,
+        dest="caption",
+        default=None,
         help="Caption text (including hashtags) for the Instagram post.",
+    )
+    parser.add_argument(
+        "--topics-file",
+        type=Path,
+        default=None,
+        help="Path to topics.json for automated queue publishing.",
+    )
+    parser.add_argument(
+        "--media-dir",
+        type=Path,
+        default=Path("media"),
+        help="Directory holding prepared media files (default: media).",
+    )
+    parser.add_argument(
+        "--topic-id",
+        default=None,
+        help="Optional specific pending topic id to select from topics.json.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=os.getenv("GITHUB_REPOSITORY", ""),
+        help="GitHub owner/repo used to construct raw image URLs.",
+    )
+    parser.add_argument(
+        "--ref",
+        default=(
+            os.getenv("GITHUB_SHA")
+            or os.getenv("GITHUB_REF_NAME")
+            or "main"
+        ),
+        help="Git branch or commit SHA used in raw GitHub image URLs.",
+    )
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Resolve/generate media and caption for the next pending topic without publishing.",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=Path,
+        default=None,
+        help="Optional path to GitHub Actions $GITHUB_OUTPUT file.",
     )
     parser.add_argument(
         "--env-file",
@@ -240,7 +1205,149 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_POLL_TIMEOUT_SECONDS,
         help=f"Max seconds to wait for container readiness (default: {DEFAULT_POLL_TIMEOUT_SECONDS}).",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs without calling the Meta Graph API or modifying topics.json.",
+    )
     return parser
+
+
+def _handle_topics_mode(args: argparse.Namespace) -> int:
+    topics_path: Path = args.topics_file
+    media_dir: Path = args.media_dir
+    repo_root = topics_path.resolve().parent
+
+    if args.prepare_only:
+        summary = prepare_topic(
+            topics_path=topics_path,
+            media_dir=media_dir,
+            repo=args.repo,
+            ref=args.ref,
+            topic_id=args.topic_id,
+            repo_root=repo_root,
+        )
+        if args.github_output is not None:
+            if not summary["has_pending"]:
+                write_github_output(
+                    args.github_output,
+                    {
+                        "has_pending": "false",
+                        "topic_id": "",
+                        "image_url": "",
+                        "asset_rel_path": "",
+                        "needs_asset_push": "false",
+                    },
+                )
+            else:
+                write_github_output(
+                    args.github_output,
+                    {
+                        "has_pending": "true",
+                        "topic_id": summary["topic_id"],
+                        "image_url": summary["image_url"],
+                        "asset_rel_path": summary["asset_rel_path"],
+                        "needs_asset_push": (
+                            "true" if summary["needs_asset_push"] else "false"
+                        ),
+                    },
+                )
+
+        # Print summary JSON (keep concise; omit full caption from GitHub outputs).
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    data = load_topics(topics_path)
+    brand = str(data.get("brand") or "The Kisan Store").strip()
+    topic = find_next_pending_topic(data, topic_id=args.topic_id)
+    if topic is None:
+        print("No pending topics found.")
+        return 0
+
+    selected_id = str(topic.get("id") or "").strip()
+    title = str(topic.get("title") or "").strip()
+    caption = (
+        args.caption
+        if args.caption is not None
+        else resolve_caption(topic, brand)
+    )
+    image_url = (args.image_url or str(topic.get("image_url") or "")).strip()
+
+    if args.dry_run:
+        if image_url:
+            if image_url.startswith("https://"):
+                try:
+                    image_url = validate_public_image_url(image_url, retries=1)
+                except ValueError as exc:
+                    print(
+                        f"Dry run note: URL not yet live or invalid ({exc})",
+                        file=sys.stderr,
+                    )
+            local_asset = ""
+        else:
+            safe_id = _sanitize_topic_id(selected_id)
+            generated_path = media_dir / "generated" / f"{safe_id}.jpg"
+            prepared = find_prepared_media_file(topic, media_dir=media_dir, repo_root=repo_root)
+            if generated_path.is_file():
+                local_asset = _to_repo_relative_posix(generated_path, repo_root)
+            elif prepared is not None:
+                local_asset = _to_repo_relative_posix(prepared, repo_root)
+            else:
+                local_asset = ""
+
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "topic_id": selected_id,
+                    "title": title,
+                    "image_url": image_url,
+                    "local_asset": local_asset,
+                    "caption_length": len(caption),
+                    "caption": caption,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if not image_url:
+        raise ValueError(
+            f"Topic {selected_id!r} has no public --image-url ready for publishing. "
+            "Run --prepare-only and push any generated asset first."
+        )
+
+    result = publish_image(
+        image_url=image_url,
+        caption=caption,
+        env_path=args.env_file,
+        wait_for_ready=not args.no_wait,
+        poll_timeout=args.poll_timeout,
+    )
+    post_id = result["media_id"]
+    mark_topic_posted(
+        topics_path=topics_path,
+        topic_id=selected_id,
+        post_id=post_id,
+        image_url=image_url,
+        caption=caption,
+    )
+
+    if args.github_output is not None:
+        write_github_output(
+            args.github_output,
+            {
+                "topic_id": selected_id,
+                "post_id": post_id,
+            },
+        )
+
+    print(
+        f"Published topic {selected_id} successfully! "
+        f"creation_id={result['creation_id']} post_id={post_id}"
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -248,9 +1355,36 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.topics_file is not None:
+            return _handle_topics_mode(args)
+
+        image_url = (
+            args.image_url
+            if args.image_url is not None
+            else args.positional_image_url
+        )
+        caption = (
+            args.caption if args.caption is not None else args.positional_caption
+        )
+
+        missing = []
+        if not image_url:
+            missing.append("--image-url")
+        if caption is None:
+            missing.append("--caption")
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+
+        if args.dry_run:
+            validated_url = validate_public_image_url(image_url)
+            print(
+                f"Dry run OK: image_url={validated_url} caption_length={len(caption)}"
+            )
+            return 0
+
         result = publish_image(
-            image_url=args.image_url,
-            caption=args.caption,
+            image_url=image_url,
+            caption=caption,
             env_path=args.env_file,
             wait_for_ready=not args.no_wait,
             poll_timeout=args.poll_timeout,
