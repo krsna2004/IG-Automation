@@ -1,71 +1,55 @@
 # IG-Automation — The Kisan Store (`@thekisanstore`)
 
-Zero-cost, mobile-manageable daily Instagram auto-poster running on **GitHub Actions** and the **Meta Instagram Graph API (`v26.0`)**.
+Self-running daily Instagram automation for **The Kisan Store** (`thekisanstore.in`, Astawan, Kumher, Bharatpur) using **Antigravity** + **GitHub Actions** + **Meta Instagram Graph API (`v26.0`)**.
 
-## How It Works
+## Daily Hands-Free Flow
 
-Every day at **10:00 AM IST** (`cron: '30 4 * * *'`), `.github/workflows/daily_post.yml`:
-
-1. Picks the first `"status": "pending"` item from [`topics.json`](topics.json).
-2. Resolves the caption (uses `caption` from `topics.json`, optional `GEMINI_API_KEY` secret, or a clean fallback template).
-3. Resolves the image:
-   - Uses `image_url` if it is a public `https://` JPEG URL.
-   - Otherwise checks `media/<topic-id>.{jpg,jpeg,png,webp}` (or `image_path` in `topics.json`). Non-JPEG, oversized, or wrong-aspect-ratio files are auto-converted and cropped to an Instagram-compliant sRGB baseline JPEG in `media/generated/<topic-id>.jpg`.
-   - Otherwise auto-generates a branded `1080×1080` JPEG card for **The Kisan Store** (or uses optional `HF_TOKEN` + `image_prompt`).
-4. Commits any newly generated/normalized image so Meta receives an immutable commit-SHA `raw.githubusercontent.com` URL.
-5. Validates the public URL is HTTP `200`, `image/jpeg`, and ≤ 8 MB, then publishes via `POST /{ig-user-id}/media` and `POST /{ig-user-id}/media_publish`.
-6. Marks the topic `"status": "posted"` in `topics.json` with `post_id`, `media_id`, `published_at`, `image_url`, and final `caption`, and commits it back.
+1. **7:30 AM IST — Antigravity Scheduled Run** (`.agents/skills/daily-ig-post/SKILL.md`):
+   - Plans today's post via `scripts/plan_next_post.py` (idempotent per IST date, rotates across 5 content pillars: `store_products`, `machinery_tips`, `plumbing_guides`, `farming_tips`, `festivals_promos`).
+   - Visual source priority:
+     1. Unprocessed owner photos dropped into `media/inbox/`.
+     2. Real store/product photos from `krsna2004/Kisan-Store` (rotated every few posts, alongside promoting newly published `thekisanstore.in` guides/schemes).
+     3. Clean text-free photorealistic 3:4 AI visuals.
+   - Overlays exact official **The Kisan Store** branding via `scripts/compose_post.py` into a **`1080×1350` (4:5 portrait)** baseline sRGB JPEG (`KH` red/gold mark, headline, location, `thekisanstore.in`, `+91 96675 40112`, `@thekisanstore`).
+   - Writes Hinglish `caption` + hashtags, descriptive English `alt_text` (`≤ 1,000` chars), and `first_comment` (address, phone, website, local hashtags) into `topics.json` and `.agents/state/ledger.json`.
+   - Validates with `scripts/bot_guard.py`, pushes a `bot/ig-YYYY-MM-DD-<slug>` branch, and opens a PR to `main`.
+2. **Immediately on PR — `Bot PR Check`** (`.github/workflows/bot-pr-check.yml`):
+   - Read-only checks: runs unit tests, validates `topics.json` schema/brand guardrails, enforces the `bot/*` file allowlist (no deletions, max 1 new topic), and verifies exact `1080×1350` JPEG specs.
+3. **On Check Pass — `Auto-Merge Bot Post PR`** (`.github/workflows/auto-merge-bot-pr.yml`):
+   - Re-verifies with `main`'s copy of `scripts/bot_guard.py` and squash-merges `bot/*` PRs while repository variable `AUTO_PUBLISH_ENABLED` is `"true"`.
+4. **10:00 AM IST — `Daily Instagram Auto-Post`** (`.github/workflows/daily_post.yml`):
+   - Publishes today's pending post (`image_url`, `caption`, native `alt_text`) to `@thekisanstore` via Meta Graph API `v26.0`, posts the `first_comment` (non-fatal if comment scope is missing), marks `"status": "posted"` in `topics.json` and `.agents/state/ledger.json`, and commits back to `main`.
 
 ## Managing From GitHub Mobile
 
-### Add new post topics
-Edit `topics.json` in the GitHub Mobile app and add an entry to `"topics"`:
+- **Pause / Resume automation:** Set repo variable **`AUTO_PUBLISH_ENABLED`** (**Settings → Secrets and variables → Actions → Variables**) to `false` to pause auto-merging and scheduled 10:00 AM IST posts, or `true` to resume. Manual `workflow_dispatch` runs always execute.
+- **Upload your own photo:** Upload any `.jpg`/`.png`/`.webp` to `media/inbox/`. The next 7:30 AM IST run automatically builds a branded 4:5 post around it.
+- **Manual run / dry-run preview:** **Actions → Daily Instagram Auto-Post → Run workflow** (`mode`: `topics` or `manual`, `dry_run`: `true`/`false`).
 
-```json
-{
-  "id": "kisan-004",
-  "title": "Drip Irrigation Saves Water",
-  "category": "Water Management",
-  "caption": "Optional caption (leave blank to auto-generate).",
-  "image_prompt": "Optional prompt for HF_TOKEN image generation.",
-  "image_url": "",
-  "status": "pending",
-  "published_at": null,
-  "media_id": null
-}
-```
+## Secrets & Permissions
 
-### Add your own images (optional)
-Upload a photo named `media/<topic-id>.jpg` (or `.png` / `.webp`) in GitHub Mobile. See [`media/README.md`](media/README.md) for details.
-
-### Run manually or preview (`dry_run`)
-In GitHub Mobile: **Actions → Daily Instagram Auto-Post → Run workflow**:
-- `mode`: `topics` (default queue) or `manual` (custom URL/caption; defaults to `test.jpg`).
-- `dry_run`: check `true` to validate and preview without posting or committing.
-
-## Repository Secrets
-
-Required:
+Required secrets:
 - `IG_USER_ID` — Numeric Instagram Professional account ID.
-- `IG_ACCESS_TOKEN` — 60-day long-lived Meta access token. **Remember to refresh this secret before it expires every 60 days** (otherwise scheduled runs will fail with an OAuth error).
+- `IG_ACCESS_TOKEN` — 60-day long-lived Meta token (**refresh before expiration**).
+  - Needs `instagram_basic` + `instagram_content_publish` for publishing posts & `alt_text`.
+  - Add **`instagram_manage_comments`** (Facebook Login) or **`instagram_business_manage_comments`** (Instagram Login) for automatic first comments. If missing, posts still publish cleanly and log a warning.
 
-Optional:
-- `GEMINI_API_KEY` — Generates captions when a topic's `caption` is blank.
-- `HF_TOKEN` — Generates images from `image_prompt` via Hugging Face Inference Router before falling back to the branded Pillow card.
-- `IG_GRAPH_API_VERSION` / `IG_GRAPH_API_HOST` — Override API version (`v26.0` default) or host auto-detection (`graph.instagram.com` for `IGAA`/`IGQV` tokens, `graph.facebook.com` otherwise).
+Optional secrets: `GEMINI_API_KEY`, `HF_TOKEN`, `IG_GRAPH_API_VERSION`, `IG_GRAPH_API_HOST`.
 
-## Local CLI & Tests
+## Local Scripts & Tests
 
 ```bash
 pip install -r requirements.txt
 
-# Dry-run next pending topic
-python publish_ig.py --topics-file topics.json --prepare-only
-python publish_ig.py --topics-file topics.json --dry-run
+# Plan next post (skip remote GitHub lookup with --no-remote)
+python scripts/plan_next_post.py
 
-# Direct mode (supports flags or positional args)
-python publish_ig.py --image-url "https://example.com/photo.jpg" --caption "Hello" --dry-run
+# Compose a branded 1080x1350 (4:5) JPEG post
+python scripts/compose_post.py --background photo.jpg --headline "Your Headline" --category "STORE UPDATE" --output media/posts/sample.jpg
 
-# Unit tests
+# Validate topics.json or a bot/* PR diff
+python scripts/bot_guard.py --topics-only
+
+# Run unit tests
 python -m unittest discover -s tests -v
 ```

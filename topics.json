@@ -1,38 +1,5 @@
 {
   "brand": "The Kisan Store",
-  "topics": [
-    {
-      "id": "kisan-001",
-      "title": "Healthy Soil, Stronger Harvest",
-      "category": "Soil Health & Organic Inputs",
-      "caption": "Great crops start beneath the surface. Enriching your soil with organic matter and balanced micronutrients improves water retention, boosts root strength, and builds long-term field fertility.\n\nExplore trusted soil nutrition essentials at The Kisan Store and give every seed the strongest start.\n\n#TheKisanStore #IndianFarmers #SoilHealth #OrganicFarming #Kisan #SmartFarming #AgriIndia",
-      "image_prompt": "Warm golden-hour close-up of an Indian farmer's hands holding rich, dark organic soil with a fresh green sprout emerging, sunlit green farmland in the background, crisp natural photography style.",
-      "image_url": "",
-      "status": "pending",
-      "published_at": null,
-      "media_id": null
-    },
-    {
-      "id": "kisan-002",
-      "title": "3 Signs Your Crop Needs Micronutrients",
-      "category": "Crop Care Tips",
-      "caption": "Yellowing leaves, stunted early growth, or uneven flowering aren't always about water — they're often your crop asking for key micronutrients like zinc, boron, and iron.\n\nCatch deficiencies early to protect your yield and quality. Save this post for your next field walk and shop genuine crop care solutions at The Kisan Store.\n\n#TheKisanStore #CropCare #FarmTips #AgricultureIndia #KisanSupport #HealthyCrops #AgriTech",
-      "image_prompt": "Clean, bright editorial infographic-style photo of vibrant green crop leaves in morning dew on an Indian farm, subtle earthy green and warm wheat palette, high-resolution natural daylight.",
-      "image_url": "",
-      "status": "pending",
-      "published_at": null,
-      "media_id": null
-    },
-    {
-      "id": "kisan-003",
-      "title": "From Quality Seeds to Prosperous Seasons",
-      "category": "Seasonal Farming & Quality Inputs",
-      "caption": "Every prosperous harvest begins with authentic, high-germination seeds and reliable farm inputs delivered on time. At The Kisan Store, we stand with farmers at every stage — from sowing to harvest.\n\nTell us what you're growing this season in the comments below!\n\n#TheKisanStore #QualitySeeds #KisanPride #IndianAgriculture #FarmingCommunity #HarvestSeason #Krishi",
-      "image_prompt": "Authentic documentary-style photo of a smiling Indian farmer inspecting thriving seasonal crops at sunrise, baskets of heirloom seeds and farming essentials in soft foreground focus, warm golden tones.",
-      "image_url": "",
-      "status": "pending",
-      "published_at": null,
-      "media_id": null
-    }
-  ]
+  "handle": "@thekisanstore",
+  "topics": []
 }
