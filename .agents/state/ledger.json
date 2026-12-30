@@ -1,6 +1,19 @@
 {
   "version": 1,
-  "posts": [],
+  "posts": [
+    {
+      "id": "2026-12-30-festivals-promos",
+      "scheduled_date": "2026-12-30",
+      "pillar": "festivals_promos",
+      "title": "Naye Saal Ki Nayi Shuruat - The Kisan Store Ke Saath",
+      "visual_source": "ai_generated",
+      "source_ref": "",
+      "status": "pending",
+      "created_at": "2026-12-30T02:03:42Z",
+      "post_id": null,
+      "published_at": null
+    }
+  ],
   "used_inbox_files": [],
   "used_kisan_store_photos": [],
   "promoted_articles": []
