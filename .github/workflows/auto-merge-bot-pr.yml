@@ -1,6 +1,7 @@
 name: Auto-Merge Bot Post PR
 
-# Mirrors krsna2004/Kisan-Store: runs main's own guard script against the PR commit
+# Mirrors krsna2004/Kisan-Store: runs main's own guard script against the PR commit,
+# moves any local media/posts/*.jpg binary out of Git onto the media-staging GitHub Release,
 # and squash-merges bot/* post PRs only while vars.AUTO_PUBLISH_ENABLED == 'true'.
 on:
   workflow_run:
@@ -41,9 +42,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Re-verify with main's bot_guard.py and squash-merge
+      - name: Re-verify with main's bot_guard.py, stage media to GitHub Release, and squash-merge
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_NAME: ${{ github.repository }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -65,5 +67,21 @@ jobs:
             --head "${HEAD_SHA}" \
             --branch "${HEAD_BRANCH}" \
             --repo-root "${WORKTREE_DIR}"
+
+          # Move any local media/posts/*.jpg binary to the media-staging GitHub Release
+          # and strip it from the PR branch before squash-merge so main's Git history stays tiny.
+          python scripts/release_media.py stage-topic \
+            --topics-file "${WORKTREE_DIR}/topics.json" \
+            --repo "${REPO_NAME}" \
+            --repo-root "${WORKTREE_DIR}" \
+            --remove-local
+
+          if [ -n "$(git -C "${WORKTREE_DIR}" status --porcelain)" ]; then
+            git -C "${WORKTREE_DIR}" config user.name "github-actions[bot]"
+            git -C "${WORKTREE_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "${WORKTREE_DIR}" add -A
+            git -C "${WORKTREE_DIR}" commit -m "Stage media to media-staging GitHub Release [skip ci]"
+            git -C "${WORKTREE_DIR}" push origin "HEAD:refs/heads/${HEAD_BRANCH}"
+          fi
 
           gh pr merge "${PR_NUM}" --squash --delete-branch

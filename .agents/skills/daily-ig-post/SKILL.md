@@ -90,7 +90,7 @@ This is an unattended scheduled run (7:30 AM IST daily). Never ask the user a qu
    ```
    (If GraphQL returns HTTP 403, fall back to REST `gh api -X POST repos/krsna2004/IG-Automation/pulls -f title=... -f body=... -f head="$BRANCH" -f base=main`.)
 
-   Wait: do NOT merge the PR manually — `Auto-Merge Bot Post PR` handles merging automatically once `Bot PR Check` passes.
+   Wait: do NOT merge the PR manually — `Auto-Merge Bot Post PR` handles merging automatically once `Bot PR Check` passes (it also uploads `media/posts/<suggested_id>.jpg` to the `media-staging` GitHub Release and strips the JPEG before squash-merging so `main` stays lightweight; `Daily Instagram Auto-Post` then auto-deletes the Release asset 7 days after publishing).
 
 7. **Report and stop:**
    Output one concise summary line: date, pillar, visual source, title, and PR link. Do not re-open or re-read files after opening the PR.

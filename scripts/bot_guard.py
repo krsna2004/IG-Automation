@@ -21,10 +21,15 @@ ALLOWED_PILLARS = {
     "farming_tips",
     "festivals_promos",
 }
+ALLOWED_MEDIA_TYPES = {"IMAGE", "REELS"}
 ALLOWED_BOT_PATHS = {"topics.json", ".agents/state/ledger.json"}
 POST_IMAGE_RE = re.compile(r"^media/posts/[A-Za-z0-9._-]+\.jpg$")
+RELEASE_DOWNLOAD_URL_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
+    r"releases/download/[A-Za-z0-9._-]+/(?P<asset>[A-Za-z0-9._%-]+)$"
+)
 GARBLED_PHONES = ("9607340112",)
-PLACEHOLDER_TOKENS = ("<IMAGE_URL>", "<PUBLIC_IMAGE_URL>", "<CAPTION>")
+PLACEHOLDER_TOKENS = ("<IMAGE_URL>", "<PUBLIC_IMAGE_URL>", "<VIDEO_URL>", "<CAPTION>")
 PLACEHOLDER_WORD_RE = re.compile(r"\b(?:TODO|TBD)\b")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 EXPECTED_SIZE = (1080, 1350)
@@ -68,6 +73,31 @@ def validate_image_4x5(image_path: Path) -> list[str]:
     return errors
 
 
+def _validate_https_media_url(
+    url: str,
+    *,
+    topic_id: str,
+    field_name: str,
+    allowed_release_exts: tuple[str, ...],
+) -> list[str]:
+    errors: list[str] = []
+    cleaned = url.strip()
+    if not cleaned.startswith("https://") or any(ch.isspace() for ch in cleaned):
+        return [f"Topic {topic_id}: {field_name} must be a clean https:// URL (got {url!r})."]
+    for token in PLACEHOLDER_TOKENS:
+        if token in cleaned:
+            errors.append(f"Topic {topic_id}: {field_name} contains placeholder token '{token}'.")
+    match = RELEASE_DOWNLOAD_URL_RE.fullmatch(cleaned)
+    if match:
+        asset_lower = match.group("asset").lower()
+        if not asset_lower.endswith(allowed_release_exts):
+            errors.append(
+                f"Topic {topic_id}: {field_name} release asset '{match.group('asset')}' "
+                f"must end with one of {allowed_release_exts}."
+            )
+    return errors
+
+
 def validate_topic_fields(
     topic: dict[str, Any],
     repo_root: Path,
@@ -80,17 +110,21 @@ def validate_topic_fields(
         errors.append("Topic is missing 'id'.")
         return errors
 
+    media_type = str(topic.get("media_type") or ("REELS" if str(topic.get("video_url") or "").strip() else "IMAGE")).strip().upper()
+    if media_type not in ALLOWED_MEDIA_TYPES:
+        errors.append(f"Topic {tid}: invalid media_type '{media_type}' (allowed: {sorted(ALLOWED_MEDIA_TYPES)}).")
+
     if require_full_schema:
-        required = (
+        required: list[str] = [
             "scheduled_date",
             "pillar",
             "title",
             "caption",
-            "alt_text",
             "first_comment",
-            "image_path",
             "status",
-        )
+        ]
+        if media_type == "IMAGE":
+            required.append("alt_text")
         for field in required:
             if not str(topic.get(field) or "").strip():
                 errors.append(f"Topic {tid}: missing required field '{field}'.")
@@ -112,12 +146,50 @@ def validate_topic_fields(
         if topic.get("status") != "pending":
             errors.append(f"Topic {tid}: new topic status must be 'pending' (got {topic.get('status')!r}).")
 
-        img_rel = str(topic.get("image_path") or "").strip()
-        if img_rel:
-            if not POST_IMAGE_RE.fullmatch(img_rel):
-                errors.append(f"Topic {tid}: image_path '{img_rel}' must match media/posts/<id>.jpg.")
+        if media_type == "REELS":
+            video_url = str(topic.get("video_url") or "").strip()
+            if not video_url:
+                errors.append(f"Topic {tid}: REELS topic requires 'video_url' (staged on GitHub Releases).")
             else:
-                errors.extend(validate_image_4x5(repo_root / img_rel))
+                errors.extend(
+                    _validate_https_media_url(
+                        video_url,
+                        topic_id=tid,
+                        field_name="video_url",
+                        allowed_release_exts=(".mp4", ".mov"),
+                    )
+                )
+            if str(topic.get("image_path") or "").strip():
+                errors.append(f"Topic {tid}: REELS topic must not reference a local image_path in Git.")
+            cover_url = str(topic.get("cover_url") or "").strip()
+            if cover_url:
+                errors.extend(
+                    _validate_https_media_url(
+                        cover_url,
+                        topic_id=tid,
+                        field_name="cover_url",
+                        allowed_release_exts=(".jpg", ".jpeg"),
+                    )
+                )
+        else:
+            img_rel = str(topic.get("image_path") or "").strip()
+            img_url = str(topic.get("image_url") or "").strip()
+            if not img_rel and not img_url:
+                errors.append(f"Topic {tid}: missing required field 'image_path' or 'image_url'.")
+            if img_rel:
+                if not POST_IMAGE_RE.fullmatch(img_rel):
+                    errors.append(f"Topic {tid}: image_path '{img_rel}' must match media/posts/<id>.jpg.")
+                else:
+                    errors.extend(validate_image_4x5(repo_root / img_rel))
+            if img_url:
+                errors.extend(
+                    _validate_https_media_url(
+                        img_url,
+                        topic_id=tid,
+                        field_name="image_url",
+                        allowed_release_exts=(".jpg", ".jpeg"),
+                    )
+                )
 
     caption = str(topic.get("caption") or "")
     alt_text = str(topic.get("alt_text") or "")
