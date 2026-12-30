@@ -41,7 +41,10 @@ GRAPH_API_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 60.0
+DEFAULT_REEL_POLL_INTERVAL_SECONDS = 5.0
+DEFAULT_REEL_POLL_TIMEOUT_SECONDS = 300.0
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_VIDEO_BYTES = 300 * 1024 * 1024
 TARGET_MAX_JPEG_BYTES = int(7.5 * 1024 * 1024)
 MIN_IMAGE_WIDTH = 320
 MAX_IMAGE_WIDTH = 1440
@@ -56,6 +59,15 @@ IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 PUBLISH_RETRY_ATTEMPTS = 3
 PUBLISH_RETRY_DELAY_SECONDS = 3.0
 SUPPORTED_MEDIA_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+SUPPORTED_MEDIA_TYPES = ("IMAGE", "REELS")
+OCTET_STREAM_CONTENT_TYPES = ("application/octet-stream", "binary/octet-stream")
+VALID_IMAGE_CONTENT_TYPES = ("image/jpeg", "image/jpg")
+VALID_VIDEO_CONTENT_TYPES = ("video/mp4", "video/quicktime", "video/x-m4v")
+MP4_MOV_ATOM_MARKERS = (b"ftyp", b"moov", b"mdat", b"wide", b"free")
+RELEASE_DOWNLOAD_URL_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
+    r"releases/download/(?P<tag>[A-Za-z0-9._-]+)/(?P<asset>[A-Za-z0-9._%-]+)$"
+)
 CARD_WIDTH = 1080
 CARD_HEIGHT = 1350
 FONT_CANDIDATES_BOLD = (
@@ -116,6 +128,41 @@ def resolve_graph_api_base_url(
     return f"{host}/{version}"
 
 
+def _peek_url_magic_bytes(url: str, timeout: int = 15, num_bytes: int = 32) -> bytes:
+    """Fetch the first few bytes of a URL to verify binary format behind octet-stream."""
+    response = requests.get(
+        url,
+        headers={"Range": f"bytes=0-{max(1, num_bytes - 1)}"},
+        allow_redirects=True,
+        stream=True,
+        timeout=timeout,
+    )
+    try:
+        if response.status_code not in (200, 206):
+            raise ValueError(
+                f"Media URL returned HTTP {response.status_code} during header inspection: {url}"
+            )
+        chunk = b""
+        for part in response.iter_content(chunk_size=num_bytes):
+            if part:
+                chunk += part
+                if len(chunk) >= num_bytes:
+                    break
+        if not chunk and isinstance(getattr(response, "content", None), (bytes, bytearray)):
+            chunk = bytes(response.content[:num_bytes])
+        return chunk[:num_bytes]
+    finally:
+        response.close()
+
+
+def _is_jpeg_magic(data: bytes) -> bool:
+    return len(data) >= 3 and data[:3] == b"\xff\xd8\xff"
+
+
+def _is_mp4_or_mov_magic(data: bytes) -> bool:
+    return len(data) >= 8 and data[4:8] in MP4_MOV_ATOM_MARKERS
+
+
 def validate_public_image_url(
     image_url: str,
     timeout: int = 15,
@@ -166,7 +213,14 @@ def validate_public_image_url(
                     f"Image URL returned HTTP {status} (expected 200): {cleaned}"
                 )
 
-            if content_type not in ("image/jpeg", "image/jpg"):
+            if content_type in OCTET_STREAM_CONTENT_TYPES:
+                magic = _peek_url_magic_bytes(cleaned, timeout=timeout)
+                if not _is_jpeg_magic(magic):
+                    raise ValueError(
+                        f"Image URL served {content_type!r} without valid JPEG magic bytes: "
+                        f"{cleaned}. Instagram Feed API requires JPEG format."
+                    )
+            elif content_type not in VALID_IMAGE_CONTENT_TYPES:
                 raise ValueError(
                     f"Image URL must serve image/jpeg (got Content-Type={content_type!r}): "
                     f"{cleaned}. Instagram Feed API requires JPEG format."
@@ -191,6 +245,90 @@ def validate_public_image_url(
             raise ValueError(f"Failed to reach image URL {cleaned}: {exc}") from exc
 
     raise ValueError(f"Failed to validate image URL {cleaned}: {last_error}")
+
+
+def validate_public_video_url(
+    video_url: str,
+    timeout: int = 15,
+    retries: int = 5,
+    retry_delay: float = 3.0,
+) -> str:
+    """Validate that video_url is a clean public HTTPS URL serving an MP4/MOV <= 300 MB."""
+    cleaned = video_url.strip()
+    if not cleaned:
+        raise ValueError("Video URL cannot be empty.")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(
+            f"Video URL must not contain whitespace or newlines: {cleaned!r}"
+        )
+    if not cleaned.startswith("https://"):
+        raise ValueError(f"Video URL must start with https://: {cleaned!r}")
+
+    last_error: Exception | None = None
+    total_attempts = max(1, retries)
+
+    for attempt in range(1, total_attempts + 1):
+        try:
+            response = requests.head(cleaned, allow_redirects=True, timeout=timeout)
+            if response.status_code == 405:
+                response.close()
+                response = requests.get(
+                    cleaned, allow_redirects=True, stream=True, timeout=timeout
+                )
+            try:
+                status = response.status_code
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                content_length_raw = response.headers.get("Content-Length")
+            finally:
+                response.close()
+
+            if status in (404, 429, 500, 502, 503, 504) and attempt < total_attempts:
+                last_error = ValueError(f"Video URL returned HTTP {status}: {cleaned}")
+                time.sleep(retry_delay)
+                continue
+
+            if status != 200:
+                raise ValueError(
+                    f"Video URL returned HTTP {status} (expected 200): {cleaned}"
+                )
+
+            if content_type in OCTET_STREAM_CONTENT_TYPES:
+                magic = _peek_url_magic_bytes(cleaned, timeout=timeout)
+                if not _is_mp4_or_mov_magic(magic):
+                    raise ValueError(
+                        f"Video URL served {content_type!r} without valid MP4/MOV header bytes: "
+                        f"{cleaned}. Instagram Reels API requires MP4 or MOV video."
+                    )
+            elif content_type not in VALID_VIDEO_CONTENT_TYPES:
+                raise ValueError(
+                    f"Video URL must serve video/mp4 or video/quicktime "
+                    f"(got Content-Type={content_type!r}): {cleaned}."
+                )
+
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw)
+                except ValueError:
+                    content_length = 0
+                if content_length > MAX_VIDEO_BYTES:
+                    raise ValueError(
+                        f"Video exceeds Instagram Reels 300 MB limit ({content_length} bytes): {cleaned}"
+                    )
+
+            return cleaned
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt < total_attempts:
+                time.sleep(retry_delay)
+                continue
+            raise ValueError(f"Failed to reach video URL {cleaned}: {exc}") from exc
+
+    raise ValueError(f"Failed to validate video URL {cleaned}: {last_error}")
 
 
 def load_credentials(env_path: Path | None = None) -> tuple[str, str]:
@@ -464,6 +602,111 @@ def publish_image(
     return {
         "creation_id": creation_id,
         "media_id": media_id,
+        "first_comment_status": comment_result["status"],
+        "first_comment_id": comment_result["comment_id"],
+        "first_comment_error": comment_result["error"],
+    }
+
+
+def create_reel_container(
+    ig_user_id: str,
+    access_token: str,
+    video_url: str,
+    caption: str,
+    *,
+    share_to_feed: bool = True,
+    cover_url: str | None = None,
+    thumb_offset: int | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+) -> str:
+    """Step 1 (Reels): Create an Instagram Reel container via POST /{id}/media."""
+    base_url = resolve_graph_api_base_url(access_token)
+    url = f"{base_url}/{ig_user_id}/media"
+    data: dict[str, Any] = {
+        "media_type": "REELS",
+        "video_url": video_url,
+        "caption": caption,
+        "share_to_feed": "true" if share_to_feed else "false",
+        "access_token": access_token,
+    }
+    cleaned_cover = str(cover_url or "").strip()
+    if cleaned_cover:
+        data["cover_url"] = cleaned_cover
+    elif thumb_offset is not None and thumb_offset >= 0:
+        data["thumb_offset"] = str(int(thumb_offset))
+
+    response = requests.post(url, data=data, timeout=timeout)
+    payload = _parse_graph_response(response)
+
+    creation_id = payload.get("id")
+    if not creation_id:
+        raise InstagramAPIError(
+            f"Reel container response did not include an 'id': {payload}"
+        )
+    return str(creation_id)
+
+
+def publish_reel(
+    video_url: str,
+    caption: str,
+    *,
+    share_to_feed: bool = True,
+    cover_url: str | None = None,
+    thumb_offset: int | None = None,
+    first_comment: str | None = None,
+    env_path: Path | None = None,
+    wait_for_ready: bool = True,
+    poll_interval: float = DEFAULT_REEL_POLL_INTERVAL_SECONDS,
+    poll_timeout: float = DEFAULT_REEL_POLL_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """End-to-end helper to create, poll, and publish an Instagram Reel."""
+    validated_video = validate_public_video_url(video_url)
+    validated_cover: str | None = None
+    if cover_url and cover_url.strip():
+        validated_cover = validate_public_image_url(cover_url)
+
+    ig_user_id, access_token = load_credentials(env_path=env_path)
+
+    creation_id = create_reel_container(
+        ig_user_id=ig_user_id,
+        access_token=access_token,
+        video_url=validated_video,
+        caption=caption,
+        share_to_feed=share_to_feed,
+        cover_url=validated_cover,
+        thumb_offset=thumb_offset,
+    )
+
+    if wait_for_ready:
+        wait_for_container_ready(
+            creation_id=creation_id,
+            access_token=access_token,
+            poll_interval=poll_interval,
+            poll_timeout=poll_timeout,
+        )
+
+    media_id = publish_media_container(
+        ig_user_id=ig_user_id,
+        access_token=access_token,
+        creation_id=creation_id,
+    )
+
+    comment_result: dict[str, Any] = {
+        "status": "skipped",
+        "comment_id": None,
+        "error": None,
+    }
+    if first_comment and first_comment.strip():
+        comment_result = post_first_comment(
+            media_id=media_id,
+            access_token=access_token,
+            message=first_comment,
+        )
+
+    return {
+        "creation_id": creation_id,
+        "media_id": media_id,
+        "media_type": "REELS",
         "first_comment_status": comment_result["status"],
         "first_comment_id": comment_result["comment_id"],
         "first_comment_error": comment_result["error"],
@@ -979,6 +1222,29 @@ def _to_repo_relative_posix(path: Path, repo_root: Path) -> str:
         return path.as_posix().lstrip("./")
 
 
+def _extract_release_asset_from_url(url: str) -> tuple[str, str] | None:
+    """If url is a GitHub Release download URL, return ``(tag, asset_name)``."""
+    match = RELEASE_DOWNLOAD_URL_RE.fullmatch(str(url or "").strip())
+    if not match:
+        return None
+    from urllib.parse import unquote
+
+    return match.group("tag"), unquote(match.group("asset"))
+
+
+def _resolve_topic_media_type(topic: dict[str, Any]) -> str:
+    raw = str(topic.get("media_type") or "").strip().upper()
+    if raw:
+        if raw not in SUPPORTED_MEDIA_TYPES:
+            raise ValueError(
+                f"Unsupported media_type {raw!r}; expected one of {SUPPORTED_MEDIA_TYPES}."
+            )
+        return raw
+    if str(topic.get("video_url") or "").strip():
+        return "REELS"
+    return "IMAGE"
+
+
 def prepare_topic(
     topics_path: Path,
     media_dir: Path,
@@ -987,7 +1253,7 @@ def prepare_topic(
     topic_id: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Select the next pending topic and resolve/prepare its caption and image."""
+    """Select the next pending topic and resolve/prepare its caption and image or Reel."""
     root = (repo_root or topics_path.resolve().parent).resolve()
     data = load_topics(topics_path)
     brand = str(data.get("brand") or "The Kisan Store").strip()
@@ -999,15 +1265,36 @@ def prepare_topic(
     safe_id = _sanitize_topic_id(raw_id)
     title = str(topic.get("title") or "").strip()
     caption = resolve_caption(topic, brand)
+    media_type = _resolve_topic_media_type(topic)
+
+    if media_type == "REELS":
+        video_url = str(topic.get("video_url") or "").strip()
+        cover_url = str(topic.get("cover_url") or "").strip()
+        return {
+            "has_pending": True,
+            "topic_id": raw_id,
+            "media_type": "REELS",
+            "title": title,
+            "caption": caption,
+            "image_url": "",
+            "video_url": video_url,
+            "cover_url": cover_url,
+            "asset_rel_path": "",
+            "needs_asset_push": False,
+            "source": "video_url",
+        }
 
     existing_url = str(topic.get("image_url") or "").strip()
     if existing_url.startswith("https://"):
         return {
             "has_pending": True,
             "topic_id": raw_id,
+            "media_type": "IMAGE",
             "title": title,
             "caption": caption,
             "image_url": existing_url,
+            "video_url": "",
+            "cover_url": "",
             "asset_rel_path": "",
             "needs_asset_push": False,
             "source": "image_url",
@@ -1027,9 +1314,12 @@ def prepare_topic(
             return {
                 "has_pending": True,
                 "topic_id": raw_id,
+                "media_type": "IMAGE",
                 "title": title,
                 "caption": caption,
                 "image_url": raw_url,
+                "video_url": "",
+                "cover_url": "",
                 "asset_rel_path": rel_path,
                 "needs_asset_push": False,
                 "source": "prepared_media",
@@ -1040,9 +1330,12 @@ def prepare_topic(
         return {
             "has_pending": True,
             "topic_id": raw_id,
+            "media_type": "IMAGE",
             "title": title,
             "caption": caption,
             "image_url": "",
+            "video_url": "",
+            "cover_url": "",
             "asset_rel_path": rel_path,
             "needs_asset_push": True,
             "source": "normalized_media",
@@ -1053,9 +1346,12 @@ def prepare_topic(
     return {
         "has_pending": True,
         "topic_id": raw_id,
+        "media_type": "IMAGE",
         "title": title,
         "caption": caption,
         "image_url": "",
+        "video_url": "",
+        "cover_url": "",
         "asset_rel_path": rel_path,
         "needs_asset_push": True,
         "source": "generated_card",
@@ -1069,6 +1365,7 @@ def _sync_ledger_posted(
     published_at: str,
     first_comment_status: str | None = None,
     first_comment_id: str | None = None,
+    media_type: str | None = None,
 ) -> None:
     """Keep .agents/state/ledger.json in sync when a topic is posted."""
     ledger_path = repo_root / ".agents" / "state" / "ledger.json"
@@ -1087,6 +1384,8 @@ def _sync_ledger_posted(
                 entry["status"] = "posted"
                 entry["post_id"] = str(post_id)
                 entry["published_at"] = published_at
+                if media_type:
+                    entry["media_type"] = media_type
                 if first_comment_status:
                     entry["first_comment_status"] = first_comment_status
                 if first_comment_id:
@@ -1100,6 +1399,8 @@ def _sync_ledger_posted(
                 "post_id": str(post_id),
                 "published_at": published_at,
             }
+            if media_type:
+                record["media_type"] = media_type
             if first_comment_status:
                 record["first_comment_status"] = first_comment_status
             if first_comment_id:
@@ -1123,6 +1424,10 @@ def mark_topic_posted(
     alt_text: str | None = None,
     first_comment_status: str | None = None,
     first_comment_id: str | None = None,
+    media_type: str | None = None,
+    video_url: str | None = None,
+    release_tag: str | None = None,
+    release_asset: str | None = None,
 ) -> dict[str, Any]:
     """Update a topic's status to posted and persist topics.json (+ ledger.json if present)."""
     data = load_topics(topics_path)
@@ -1131,18 +1436,44 @@ def mark_topic_posted(
 
     for topic in data.get("topics", []):
         if isinstance(topic, dict) and topic.get("id") == topic_id:
+            resolved_media_type = (
+                media_type
+                or str(topic.get("media_type") or "").strip().upper()
+                or ("REELS" if video_url else "IMAGE")
+            )
             topic["status"] = "posted"
             topic["post_id"] = str(post_id)
             topic["media_id"] = str(post_id)
             topic["published_at"] = timestamp
-            topic["image_url"] = image_url
+            if resolved_media_type == "REELS" or "media_type" in topic:
+                topic["media_type"] = resolved_media_type
+            if resolved_media_type == "REELS":
+                if video_url:
+                    topic["video_url"] = video_url
+            else:
+                topic["image_url"] = image_url
             topic["caption"] = caption
-            if alt_text:
+            if alt_text and resolved_media_type != "REELS":
                 topic["alt_text"] = alt_text
             if first_comment_status:
                 topic["first_comment_status"] = first_comment_status
             if first_comment_id:
                 topic["first_comment_id"] = str(first_comment_id)
+
+            primary_url = video_url if resolved_media_type == "REELS" else image_url
+            inferred = _extract_release_asset_from_url(primary_url or "")
+            if release_tag:
+                topic["release_tag"] = release_tag
+            elif inferred and not topic.get("release_tag"):
+                topic["release_tag"] = inferred[0]
+            if release_asset:
+                topic["release_asset"] = release_asset
+            elif inferred and not topic.get("release_asset"):
+                topic["release_asset"] = inferred[1]
+            if topic.get("release_asset") and "media_cleaned" not in topic:
+                topic["media_cleaned"] = False
+                topic["media_cleaned_at"] = None
+
             matched = topic
             break
 
@@ -1157,6 +1488,7 @@ def mark_topic_posted(
         published_at=timestamp,
         first_comment_status=first_comment_status,
         first_comment_id=first_comment_id,
+        media_type=matched.get("media_type"),
     )
     return matched
 
@@ -1174,7 +1506,7 @@ def write_github_output(output_path: Path, values: dict[str, str]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Publish an image URL + caption or the next pending topic from "
+            "Publish an image/Reel URL + caption or the next pending topic from "
             "topics.json to Instagram via Meta Graph API."
         )
     )
@@ -1191,22 +1523,66 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional positional caption text for the Instagram post.",
     )
     parser.add_argument(
+        "--media-type",
+        dest="media_type",
+        choices=SUPPORTED_MEDIA_TYPES,
+        default=None,
+        help="Media type to publish: IMAGE or REELS (inferred automatically if omitted).",
+    )
+    parser.add_argument(
         "--image-url",
         dest="image_url",
         default=None,
         help="Publicly accessible HTTPS URL of the JPEG image to publish.",
     )
     parser.add_argument(
+        "--video-url",
+        dest="video_url",
+        default=None,
+        help="Publicly accessible HTTPS URL of the MP4/MOV video to publish as a Reel.",
+    )
+    parser.add_argument(
+        "--cover-url",
+        dest="cover_url",
+        default=None,
+        help="Optional public HTTPS JPEG cover image URL for a Reel.",
+    )
+    parser.add_argument(
+        "--thumb-offset",
+        dest="thumb_offset",
+        type=int,
+        default=None,
+        help="Optional thumbnail frame offset in milliseconds for a Reel.",
+    )
+    parser.add_argument(
+        "--no-share-to-feed",
+        dest="no_share_to_feed",
+        action="store_true",
+        help="For Reels: do not cross-post to the main profile grid (default shares to feed).",
+    )
+    parser.add_argument(
+        "--release-tag",
+        dest="release_tag",
+        default=None,
+        help="Optional GitHub Release tag hosting the staged media asset.",
+    )
+    parser.add_argument(
+        "--release-asset",
+        dest="release_asset",
+        default=None,
+        help="Optional GitHub Release asset filename for 7-day auto-cleanup tracking.",
+    )
+    parser.add_argument(
         "--caption",
         dest="caption",
         default=None,
-        help="Caption text (including hashtags) for the Instagram post.",
+        help="Caption text (including hashtags) for the Instagram post or Reel.",
     )
     parser.add_argument(
         "--alt-text",
         dest="alt_text",
         default=None,
-        help="Optional native Instagram alt text (<= 1000 chars) for the image.",
+        help="Optional native Instagram alt text (<= 1000 chars) for image posts.",
     )
     parser.add_argument(
         "--first-comment",
@@ -1270,8 +1646,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--poll-timeout",
         type=float,
-        default=DEFAULT_POLL_TIMEOUT_SECONDS,
-        help=f"Max seconds to wait for container readiness (default: {DEFAULT_POLL_TIMEOUT_SECONDS}).",
+        default=None,
+        help=(
+            f"Max seconds to wait for container readiness "
+            f"(default: {DEFAULT_POLL_TIMEOUT_SECONDS}s for IMAGE, {DEFAULT_REEL_POLL_TIMEOUT_SECONDS}s for REELS)."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -1302,7 +1681,10 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
                     {
                         "has_pending": "false",
                         "topic_id": "",
+                        "media_type": "",
                         "image_url": "",
+                        "video_url": "",
+                        "cover_url": "",
                         "asset_rel_path": "",
                         "needs_asset_push": "false",
                     },
@@ -1313,7 +1695,10 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
                     {
                         "has_pending": "true",
                         "topic_id": summary["topic_id"],
-                        "image_url": summary["image_url"],
+                        "media_type": summary.get("media_type", "IMAGE"),
+                        "image_url": summary.get("image_url", ""),
+                        "video_url": summary.get("video_url", ""),
+                        "cover_url": summary.get("cover_url", ""),
                         "asset_rel_path": summary["asset_rel_path"],
                         "needs_asset_push": (
                             "true" if summary["needs_asset_push"] else "false"
@@ -1333,6 +1718,7 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
 
     selected_id = str(topic.get("id") or "").strip()
     title = str(topic.get("title") or "").strip()
+    media_type = args.media_type or _resolve_topic_media_type(topic)
     caption = (
         args.caption
         if args.caption is not None
@@ -1349,8 +1735,57 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
         else str(topic.get("first_comment") or "").strip()
     )
     image_url = (args.image_url or str(topic.get("image_url") or "")).strip()
+    video_url = (args.video_url or str(topic.get("video_url") or "")).strip()
+    cover_url = (args.cover_url or str(topic.get("cover_url") or "")).strip()
+    thumb_offset = (
+        args.thumb_offset
+        if args.thumb_offset is not None
+        else topic.get("thumb_offset")
+    )
+    share_to_feed = (
+        False
+        if args.no_share_to_feed
+        else bool(topic.get("share_to_feed", True))
+    )
 
     if args.dry_run:
+        if media_type == "REELS":
+            if video_url and video_url.startswith("https://"):
+                try:
+                    video_url = validate_public_video_url(video_url, retries=1)
+                except ValueError as exc:
+                    print(
+                        f"Dry run note: Video URL not yet live or invalid ({exc})",
+                        file=sys.stderr,
+                    )
+            if cover_url and cover_url.startswith("https://"):
+                try:
+                    cover_url = validate_public_image_url(cover_url, retries=1)
+                except ValueError as exc:
+                    print(
+                        f"Dry run note: Cover URL not yet live or invalid ({exc})",
+                        file=sys.stderr,
+                    )
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "topic_id": selected_id,
+                        "media_type": "REELS",
+                        "title": title,
+                        "video_url": video_url,
+                        "cover_url": cover_url,
+                        "share_to_feed": share_to_feed,
+                        "caption_length": len(caption),
+                        "caption": caption,
+                        "first_comment": first_comment,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
         if image_url:
             if image_url.startswith("https://"):
                 try:
@@ -1377,6 +1812,7 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
                 {
                     "dry_run": True,
                     "topic_id": selected_id,
+                    "media_type": "IMAGE",
                     "title": title,
                     "image_url": image_url,
                     "local_asset": local_asset,
@@ -1391,21 +1827,48 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
         )
         return 0
 
-    if not image_url:
-        raise ValueError(
-            f"Topic {selected_id!r} has no public --image-url ready for publishing. "
-            "Run --prepare-only and push any generated asset first."
+    if media_type == "REELS":
+        if not video_url:
+            raise ValueError(
+                f"Reel topic {selected_id!r} has no public --video-url ready for publishing."
+            )
+        poll_timeout = (
+            args.poll_timeout
+            if args.poll_timeout is not None
+            else DEFAULT_REEL_POLL_TIMEOUT_SECONDS
+        )
+        result = publish_reel(
+            video_url=video_url,
+            caption=caption,
+            share_to_feed=share_to_feed,
+            cover_url=cover_url or None,
+            thumb_offset=int(thumb_offset) if thumb_offset is not None else None,
+            first_comment=first_comment or None,
+            env_path=args.env_file,
+            wait_for_ready=not args.no_wait,
+            poll_timeout=poll_timeout,
+        )
+    else:
+        if not image_url:
+            raise ValueError(
+                f"Topic {selected_id!r} has no public --image-url ready for publishing. "
+                "Run --prepare-only and upload/stage any generated asset first."
+            )
+        poll_timeout = (
+            args.poll_timeout
+            if args.poll_timeout is not None
+            else DEFAULT_POLL_TIMEOUT_SECONDS
+        )
+        result = publish_image(
+            image_url=image_url,
+            caption=caption,
+            alt_text=alt_text,
+            first_comment=first_comment or None,
+            env_path=args.env_file,
+            wait_for_ready=not args.no_wait,
+            poll_timeout=poll_timeout,
         )
 
-    result = publish_image(
-        image_url=image_url,
-        caption=caption,
-        alt_text=alt_text,
-        first_comment=first_comment or None,
-        env_path=args.env_file,
-        wait_for_ready=not args.no_wait,
-        poll_timeout=args.poll_timeout,
-    )
     post_id = result["media_id"]
     mark_topic_posted(
         topics_path=topics_path,
@@ -1413,9 +1876,13 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
         post_id=post_id,
         image_url=image_url,
         caption=caption,
-        alt_text=alt_text,
+        alt_text=alt_text if media_type != "REELS" else None,
         first_comment_status=result.get("first_comment_status"),
         first_comment_id=result.get("first_comment_id"),
+        media_type=media_type,
+        video_url=video_url if media_type == "REELS" else None,
+        release_tag=args.release_tag,
+        release_asset=args.release_asset,
     )
 
     if args.github_output is not None:
@@ -1423,13 +1890,14 @@ def _handle_topics_mode(args: argparse.Namespace) -> int:
             args.github_output,
             {
                 "topic_id": selected_id,
+                "media_type": media_type,
                 "post_id": post_id,
                 "first_comment_status": str(result.get("first_comment_status") or "skipped"),
             },
         )
 
     print(
-        f"Published topic {selected_id} successfully! "
+        f"Published {media_type} topic {selected_id} successfully! "
         f"creation_id={result['creation_id']} post_id={post_id} "
         f"first_comment_status={result.get('first_comment_status')}"
     )
@@ -1444,48 +1912,94 @@ def main(argv: list[str] | None = None) -> int:
         if args.topics_file is not None:
             return _handle_topics_mode(args)
 
-        image_url = (
-            args.image_url
-            if args.image_url is not None
-            else args.positional_image_url
-        )
+        media_type = args.media_type or ("REELS" if args.video_url else "IMAGE")
         caption = (
             args.caption if args.caption is not None else args.positional_caption
         )
 
-        missing = []
-        if not image_url:
-            missing.append("--image-url")
-        if caption is None:
-            missing.append("--caption")
-        if missing:
-            parser.error(f"the following arguments are required: {', '.join(missing)}")
+        if media_type == "REELS":
+            video_url = args.video_url or args.positional_image_url
+            missing = []
+            if not video_url:
+                missing.append("--video-url")
+            if caption is None:
+                missing.append("--caption")
+            if missing:
+                parser.error(f"the following arguments are required: {', '.join(missing)}")
 
-        if args.dry_run:
-            validated_url = validate_public_image_url(image_url)
-            print(
-                f"Dry run OK: image_url={validated_url} "
-                f"caption_length={len(caption)} "
-                f"alt_text_length={len(args.alt_text or '')} "
-                f"has_first_comment={bool((args.first_comment or '').strip())}"
+            if args.dry_run:
+                validated_video = validate_public_video_url(video_url)
+                if args.cover_url:
+                    validate_public_image_url(args.cover_url)
+                print(
+                    f"Dry run OK (REELS): video_url={validated_video} "
+                    f"share_to_feed={not args.no_share_to_feed} "
+                    f"caption_length={len(caption)} "
+                    f"has_first_comment={bool((args.first_comment or '').strip())}"
+                )
+                return 0
+
+            poll_timeout = (
+                args.poll_timeout
+                if args.poll_timeout is not None
+                else DEFAULT_REEL_POLL_TIMEOUT_SECONDS
             )
-            return 0
+            result = publish_reel(
+                video_url=video_url,
+                caption=caption,
+                share_to_feed=not args.no_share_to_feed,
+                cover_url=args.cover_url,
+                thumb_offset=args.thumb_offset,
+                first_comment=args.first_comment,
+                env_path=args.env_file,
+                wait_for_ready=not args.no_wait,
+                poll_timeout=poll_timeout,
+            )
+        else:
+            image_url = (
+                args.image_url
+                if args.image_url is not None
+                else args.positional_image_url
+            )
+            missing = []
+            if not image_url:
+                missing.append("--image-url")
+            if caption is None:
+                missing.append("--caption")
+            if missing:
+                parser.error(f"the following arguments are required: {', '.join(missing)}")
 
-        result = publish_image(
-            image_url=image_url,
-            caption=caption,
-            alt_text=args.alt_text,
-            first_comment=args.first_comment,
-            env_path=args.env_file,
-            wait_for_ready=not args.no_wait,
-            poll_timeout=args.poll_timeout,
-        )
+            if args.dry_run:
+                validated_url = validate_public_image_url(image_url)
+                print(
+                    f"Dry run OK: image_url={validated_url} "
+                    f"caption_length={len(caption)} "
+                    f"alt_text_length={len(args.alt_text or '')} "
+                    f"has_first_comment={bool((args.first_comment or '').strip())}"
+                )
+                return 0
+
+            poll_timeout = (
+                args.poll_timeout
+                if args.poll_timeout is not None
+                else DEFAULT_POLL_TIMEOUT_SECONDS
+            )
+            result = publish_image(
+                image_url=image_url,
+                caption=caption,
+                alt_text=args.alt_text,
+                first_comment=args.first_comment,
+                env_path=args.env_file,
+                wait_for_ready=not args.no_wait,
+                poll_timeout=poll_timeout,
+            )
     except (ValueError, InstagramAPIError, TimeoutError, requests.RequestException) as exc:
         print(f"Error publishing to Instagram: {exc}", file=sys.stderr)
         return 1
 
     print(
-        f"Published successfully! creation_id={result['creation_id']} "
+        f"Published successfully ({result.get('media_type', 'IMAGE')})! "
+        f"creation_id={result['creation_id']} "
         f"media_id={result['media_id']} "
         f"first_comment_status={result.get('first_comment_status')}"
     )

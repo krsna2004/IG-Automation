@@ -7,15 +7,34 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode: topics queue or manual URL/caption'
+        description: 'Run mode: topics queue, manual post/reel, or release media cleanup'
         type: choice
         options:
           - topics
           - manual
+          - cleanup
         default: topics
         required: false
+      media_type:
+        description: 'Manual mode only: IMAGE or REELS'
+        type: choice
+        options:
+          - IMAGE
+          - REELS
+        default: IMAGE
+        required: false
       image_url:
-        description: 'Manual mode only: public HTTPS JPEG URL (defaults to test.jpg)'
+        description: 'Manual IMAGE mode: public HTTPS JPEG URL (defaults to test.jpg)'
+        type: string
+        default: ''
+        required: false
+      video_url:
+        description: 'Manual REELS mode: public HTTPS MP4/MOV URL (e.g. media-staging Release URL)'
+        type: string
+        default: ''
+        required: false
+      cover_url:
+        description: 'Manual REELS mode (optional): public HTTPS JPEG cover URL'
         type: string
         default: ''
         required: false
@@ -24,8 +43,13 @@ on:
         type: string
         default: ''
         required: false
+      retention_days:
+        description: 'Auto-delete staged Release assets posted at least N days ago (default: 7; 0 = immediate)'
+        type: string
+        default: '7'
+        required: false
       dry_run:
-        description: 'Validate and preview without publishing or committing changes'
+        description: 'Validate and preview without publishing, deleting assets, or committing changes'
         type: boolean
         default: false
         required: false
@@ -39,7 +63,7 @@ concurrency:
 
 jobs:
   post:
-    # Scheduled daily posts respect the AUTO_PUBLISH_ENABLED kill switch; manual runs always execute.
+    # Scheduled daily runs respect the AUTO_PUBLISH_ENABLED kill switch; manual runs always execute.
     if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -57,26 +81,39 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Publish manual post to Instagram
+      - name: Publish manual post or Reel to Instagram
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'manual' }}
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          INPUT_MEDIA_TYPE: ${{ inputs.media_type }}
           INPUT_IMAGE_URL: ${{ inputs.image_url }}
+          INPUT_VIDEO_URL: ${{ inputs.video_url }}
+          INPUT_COVER_URL: ${{ inputs.cover_url }}
           INPUT_CAPTION: ${{ inputs.caption }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           REPO_NAME: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          IMAGE_URL="${INPUT_IMAGE_URL}"
-          if [ -z "${IMAGE_URL}" ]; then
-            IMAGE_URL="https://raw.githubusercontent.com/${REPO_NAME}/${REF_NAME}/test.jpg"
-          fi
+          MEDIA_TYPE="${INPUT_MEDIA_TYPE:-IMAGE}"
           CAPTION="${INPUT_CAPTION}"
           if [ -z "${CAPTION}" ]; then
             CAPTION="Test post from GitHub Actions"
           fi
-          ARGS=(--image-url "${IMAGE_URL}" --caption "${CAPTION}")
+
+          if [ "${MEDIA_TYPE}" = "REELS" ]; then
+            ARGS=(--media-type REELS --video-url "${INPUT_VIDEO_URL}" --caption "${CAPTION}")
+            if [ -n "${INPUT_COVER_URL}" ]; then
+              ARGS+=(--cover-url "${INPUT_COVER_URL}")
+            fi
+          else
+            IMAGE_URL="${INPUT_IMAGE_URL}"
+            if [ -z "${IMAGE_URL}" ]; then
+              IMAGE_URL="https://raw.githubusercontent.com/${REPO_NAME}/${REF_NAME}/test.jpg"
+            fi
+            ARGS=(--media-type IMAGE --image-url "${IMAGE_URL}" --caption "${CAPTION}")
+          fi
+
           if [ "${INPUT_DRY_RUN}" = "true" ]; then
             ARGS+=(--dry-run)
           fi
@@ -84,7 +121,7 @@ jobs:
 
       - name: Prepare next pending topic
         id: prepare
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'manual' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'topics' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -99,61 +136,98 @@ jobs:
             --prepare-only \
             --github-output "${GITHUB_OUTPUT}"
 
-      - name: Commit and push prepared image asset
-        id: push_asset
-        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' && steps.prepare.outputs.needs_asset_push == 'true' && inputs.dry_run != true }}
+      - name: Stage generated/normalized image to GitHub Release
+        id: stage_asset
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode == 'topics') && steps.prepare.outputs.has_pending == 'true' && steps.prepare.outputs.needs_asset_push == 'true' && inputs.dry_run != true }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ASSET_REL_PATH: ${{ steps.prepare.outputs.asset_rel_path }}
           TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
           REPO_NAME: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- "${ASSET_REL_PATH}"
-          if git diff --cached --quiet; then
-            echo "No new asset changes to commit."
-          else
-            git commit -m "Add prepared media for ${TOPIC_ID} [skip ci]"
-            git pull --rebase origin "${REF_NAME}"
-            git push origin "HEAD:${REF_NAME}"
-          fi
-          ASSET_SHA="$(git rev-parse HEAD)"
-          echo "image_url=https://raw.githubusercontent.com/${REPO_NAME}/${ASSET_SHA}/${ASSET_REL_PATH}" >> "${GITHUB_OUTPUT}"
+          python scripts/release_media.py upload \
+            --file "${ASSET_REL_PATH}" \
+            --asset-name "${TOPIC_ID}.jpg" \
+            --repo "${REPO_NAME}" \
+            --github-output "${GITHUB_OUTPUT}"
 
       - name: Publish topic to Instagram
         id: publish
-        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' }}
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode == 'topics') && steps.prepare.outputs.has_pending == 'true' }}
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
-          PUSHED_IMAGE_URL: ${{ steps.push_asset.outputs.image_url }}
+          MEDIA_TYPE: ${{ steps.prepare.outputs.media_type }}
+          STAGED_IMAGE_URL: ${{ steps.stage_asset.outputs.download_url }}
+          STAGED_RELEASE_TAG: ${{ steps.stage_asset.outputs.release_tag }}
+          STAGED_ASSET_NAME: ${{ steps.stage_asset.outputs.asset_name }}
           PREPARED_IMAGE_URL: ${{ steps.prepare.outputs.image_url }}
+          PREPARED_VIDEO_URL: ${{ steps.prepare.outputs.video_url }}
+          PREPARED_COVER_URL: ${{ steps.prepare.outputs.cover_url }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          FINAL_IMAGE_URL="${PUSHED_IMAGE_URL:-${PREPARED_IMAGE_URL}}"
           ARGS=(
             --topics-file topics.json
             --media-dir media
             --topic-id "${TOPIC_ID}"
             --github-output "${GITHUB_OUTPUT}"
           )
-          if [ -n "${FINAL_IMAGE_URL}" ]; then
-            ARGS+=(--image-url "${FINAL_IMAGE_URL}")
+          if [ "${MEDIA_TYPE}" = "REELS" ]; then
+            ARGS+=(--media-type REELS)
+            if [ -n "${PREPARED_VIDEO_URL}" ]; then
+              ARGS+=(--video-url "${PREPARED_VIDEO_URL}")
+            fi
+            if [ -n "${PREPARED_COVER_URL}" ]; then
+              ARGS+=(--cover-url "${PREPARED_COVER_URL}")
+            fi
+          else
+            FINAL_IMAGE_URL="${STAGED_IMAGE_URL:-${PREPARED_IMAGE_URL}}"
+            if [ -n "${FINAL_IMAGE_URL}" ]; then
+              ARGS+=(--image-url "${FINAL_IMAGE_URL}")
+            fi
+            if [ -n "${STAGED_RELEASE_TAG}" ]; then
+              ARGS+=(--release-tag "${STAGED_RELEASE_TAG}")
+            fi
+            if [ -n "${STAGED_ASSET_NAME}" ]; then
+              ARGS+=(--release-asset "${STAGED_ASSET_NAME}")
+            fi
           fi
           if [ "${INPUT_DRY_RUN}" = "true" ]; then
             ARGS+=(--dry-run)
           fi
           python publish_ig.py "${ARGS[@]}"
 
+      - name: Auto-delete expired staged Release media (7+ days after publish)
+        id: cleanup
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'topics' || inputs.mode == 'cleanup' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          RETENTION_DAYS: ${{ inputs.retention_days || '7' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS=(
+            cleanup
+            --topics-file topics.json
+            --ledger-file .agents/state/ledger.json
+            --repo "${REPO_NAME}"
+            --retention-days "${RETENTION_DAYS}"
+            --github-output "${GITHUB_OUTPUT}"
+          )
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python scripts/release_media.py "${ARGS[@]}"
+
       - name: Commit updated topics.json and ledger
         id: commit_topics
-        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode != 'manual') && steps.prepare.outputs.has_pending == 'true' && inputs.dry_run != true }}
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.mode == 'topics' || inputs.mode == 'cleanup') && inputs.dry_run != true }}
         env:
-          TOPIC_ID: ${{ steps.prepare.outputs.topic_id }}
+          TOPIC_ID: ${{ steps.publish.outputs.topic_id }}
           POST_ID: ${{ steps.publish.outputs.post_id }}
+          CLEANED_COUNT: ${{ steps.cleanup.outputs.cleaned_count }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           git config user.name "github-actions[bot]"
@@ -163,9 +237,16 @@ jobs:
             git add -- .agents/state/ledger.json
           fi
           if git diff --cached --quiet; then
-            echo "No queue state changes to commit."
+            echo "No queue or cleanup state changes to commit."
           else
-            git commit -m "Mark ${TOPIC_ID} as posted (post_id=${POST_ID}) [skip ci]"
+            if [ -n "${TOPIC_ID}" ] && [ "${CLEANED_COUNT:-0}" -gt 0 ]; then
+              MSG="Mark ${TOPIC_ID} as posted (post_id=${POST_ID}) and clean ${CLEANED_COUNT} expired release asset(s) [skip ci]"
+            elif [ -n "${TOPIC_ID}" ]; then
+              MSG="Mark ${TOPIC_ID} as posted (post_id=${POST_ID}) [skip ci]"
+            else
+              MSG="Auto-clean ${CLEANED_COUNT:-0} expired release media asset(s) [skip ci]"
+            fi
+            git commit -m "${MSG}"
             git pull --rebase origin "${REF_NAME}"
             git push origin "HEAD:${REF_NAME}"
           fi
