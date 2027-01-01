@@ -63,15 +63,17 @@
       "image_url": "https://github.com/krsna2004/IG-Automation/releases/download/media-staging/2027-01-01-festivals-promos.jpg",
       "visual_source": "ai_generated",
       "source_ref": "",
-      "status": "pending",
+      "status": "posted",
       "created_at": "2027-01-01T02:04:43Z",
-      "published_at": null,
-      "media_id": null,
-      "post_id": null,
+      "published_at": "2027-01-01T13:02:10Z",
+      "media_id": "18126344140978401",
+      "post_id": "18126344140978401",
       "release_tag": "media-staging",
       "release_asset": "2027-01-01-festivals-promos.jpg",
       "media_cleaned": false,
-      "media_cleaned_at": null
+      "media_cleaned_at": null,
+      "first_comment_status": "posted",
+      "first_comment_id": "18034634912942221"
     }
   ]
 }
