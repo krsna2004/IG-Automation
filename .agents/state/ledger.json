@@ -44,6 +44,19 @@
       "published_at": "2027-01-01T13:02:10Z",
       "first_comment_status": "posted",
       "first_comment_id": "18034634912942221"
+    },
+    {
+      "id": "2027-01-02-store-products",
+      "scheduled_date": "2027-01-02",
+      "media_type": "IMAGE",
+      "pillar": "store_products",
+      "title": "Unnat Sichai Upkaran, Behtar Paidaawar - The Kisan Store",
+      "visual_source": "ai_generated",
+      "source_ref": "",
+      "status": "pending",
+      "created_at": "2027-01-02T02:05:08Z",
+      "post_id": null,
+      "published_at": null
     }
   ],
   "used_inbox_files": [],
